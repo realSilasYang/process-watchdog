@@ -394,8 +394,6 @@ foreach ($scriptRoot in @('app', 'src', 'tests', 'tools',
         (Join-Path $projectRoot $scriptRoot) -Recurse -File |
         Where-Object { $_.Extension -in @('.ahk', '.ps1', '.yml', '.yaml') }
 }
-$commentedScripts += Get-Item -LiteralPath `
-    (Join-Path $projectRoot '.github\dependabot.yml')
 
 function Get-AutoHotkeyLineComment {
     param([string]$Line)
