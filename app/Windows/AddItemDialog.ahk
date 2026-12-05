@@ -12,9 +12,11 @@ class AddItemDialog extends ManagedWindow {
         this.search := ApplicationSearchDialog(this)
         this.searchButton := ""
         this.browseButton := ""
+        this.browseMenu := ""
         this.okButton := ""
         this.cancelButton := ""
         this.batchStatus := ""
+        this.windowWidth := 520
         this.normalActionButtonY := 0
         this.batchActionButtonY := 0
         this.normalWindowHeight := 0
@@ -39,8 +41,41 @@ class AddItemDialog extends ManagedWindow {
         this.search.tooltip.Hide()
     }
 
+    Prewarm() {
+        if !IsObject(this.owner)
+            return false
+        if !this.IsOpen() && !this.HasWarmGui(this.owner) {
+            if !this.CreateWarmOwnedGui(this.owner,
+                    "-MinimizeBox -MaximizeBox", Tr("添加守护对象"))
+                return false
+            try {
+                this.BuildWindowContents()
+                this.EnsureBrowseMenu()
+                ShowApplicationWindow(this.gui,
+                    "Hide Center w" this.windowWidth
+                    " h" this.normalWindowHeight)
+            } catch as prewarmErr {
+                this.DestroyDialogResources()
+                throw prewarmErr
+            }
+        }
+        try this.search.Prewarm()
+        return true
+    }
+
     Show(positionPointer := true, *) {
         if this.ShowExisting() {
+            if positionPointer
+                this.PositionPointerOnSearchButton()
+            return
+        }
+
+        if this.HasWarmGui(this.owner) {
+            this.ResetWarmControls()
+            if !this.ActivateWarmOwnedGui(this.owner)
+                return
+            ShowApplicationWindow(this.gui,
+                "Center w" this.windowWidth " h" this.normalWindowHeight)
             if positionPointer
                 this.PositionPointerOnSearchButton()
             return
@@ -49,11 +84,24 @@ class AddItemDialog extends ManagedWindow {
         if !this.CreateOwnedGui(this.owner, "-MinimizeBox -MaximizeBox", Tr("添加守护对象"))
             return
         try {
+            this.BuildWindowContents()
+            ShowApplicationWindow(this.gui,
+                "Center w" this.windowWidth " h" this.normalWindowHeight)
+            if positionPointer
+                this.PositionPointerOnSearchButton()
+        } catch as openErr {
+            this.Close()
+            throw openErr
+        }
+    }
+
+    BuildWindowContents() {
         this.gui.OnEvent("Escape", ObjBindMethod(this, "Close"))
         this.gui.OnEvent("Close", ObjBindMethod(this, "Close"))
         InitializeApplicationWindow(this.gui)
         isCompact := LocalizationService.UsesCompactLayout()
-        windowWidth := isCompact ? 520 : 650
+        this.windowWidth := isCompact ? 520 : 650
+        windowWidth := this.windowWidth
         contentWidth := windowWidth - 40
 
         utilityWidth := isCompact ? 72 : 92
@@ -120,19 +168,36 @@ class AddItemDialog extends ManagedWindow {
         RegisterButtonClick(this.browseButton, ObjBindMethod(this, "ShowBrowseMenu"))
         RegisterButtonClick(this.okButton, ObjBindMethod(this, "Confirm"), ButtonFeedbackMode.Dismissive)
         RegisterButtonClick(this.cancelButton, ObjBindMethod(this, "Close"), ButtonFeedbackMode.Dismissive)
-        ShowApplicationWindow(this.gui,
-            "w" windowWidth " h" this.normalWindowHeight)
-        if positionPointer
-            this.PositionPointerOnSearchButton()
-        } catch as openErr {
-            this.Close()
-            throw openErr
+    }
+
+    ResetWarmControls() {
+        if this.edit {
+            try this.edit.Value := ""
+            try this.edit.Enabled := true
+        }
+        for button in [this.searchButton, this.browseButton, this.okButton] {
+            if button
+                SetRegisteredButtonEnabled(button, true)
+        }
+        if this.batchStatus && this.batchStatus.Visible {
+            try this.batchStatus.Visible := false
+            actionY := UiScaleService.Scale(this.normalActionButtonY)
+            for button in [this.okButton, this.cancelButton] {
+                if button
+                    try button.Move(, actionY)
+            }
         }
     }
 
     ShowBrowseMenu(*) {
-        browseMenu := this.BuildBrowseMenu()
-        browseMenu.Show()
+        this.EnsureBrowseMenu().Show()
+    }
+
+    EnsureBrowseMenu() {
+        if this.browseMenu is Menu
+            return this.browseMenu
+        this.browseMenu := this.BuildBrowseMenu()
+        return this.browseMenu
     }
 
     BuildBrowseMenu() {
@@ -556,9 +621,9 @@ class AddItemDialog extends ManagedWindow {
                 CreateAppHistoryAction("add", addedPaths))
             SaveAppsToIni()
         }
-        failureText := TrDiagnostic(failure is Error
+        batchFailureText := TrDiagnostic(failure is Error
             ? failure.Message : String(failure))
-        LogMsg(context ": " failureText)
+        LogMsg(context ": " batchFailureText)
         if this.IsBatchSessionCurrent(failureSessionId) {
             message := context Tr("。")
             if addedCount
@@ -657,7 +722,22 @@ class AddItemDialog extends ManagedWindow {
     Close(*) {
         this.CancelBatchImport(false)
         try this.search.Close()
-        this.DestroyGui()
+        if this.warmKeepAlive {
+            this.ResetWarmControls()
+            this.batchUndoState := ""
+            this.batchAddedPaths := []
+            this.HideWarmGui()
+            return
+        }
+        this.DestroyDialogResources()
+    }
+
+    DestroyDialogResources() {
+        if this.browseMenu is Menu {
+            try this.browseMenu.Delete()
+            this.browseMenu := ""
+        }
+        this.DestroyWarmGui()
         this.edit := ""
         this.pathHint := ""
         this.searchButton := ""
@@ -674,7 +754,8 @@ class AddItemDialog extends ManagedWindow {
     }
 
     Shutdown(*) {
-        try this.Close()
+        this.CancelBatchImport(false)
         try this.search.Shutdown()
+        this.DestroyDialogResources()
     }
 }

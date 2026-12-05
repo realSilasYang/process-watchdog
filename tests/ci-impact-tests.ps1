@@ -30,6 +30,9 @@ Assert-CiImpact -Path @('src/Core/GuardRuntime.ahk') -Integration $true `
     -Release $false -Scenario 'runtime changes'
 Assert-CiImpact -Path @('tools/build-release.ps1') -Integration $true `
     -Release $true -Scenario 'release engineering changes'
+Assert-CiImpact -Path @('runtime/application-update.strings.json') `
+    -Integration $true -Release $true `
+    -Scenario 'application update strings changes'
 Assert-CiImpact -Path @('assets/fonts/NotoSansCJK.ttc') -Integration $true `
     -Release $true -Scenario 'packaged font changes'
 Assert-CiImpact -Path @() -Integration $false -Release $false `

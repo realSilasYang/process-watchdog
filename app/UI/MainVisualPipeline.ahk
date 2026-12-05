@@ -27,27 +27,81 @@ ApplyNativeWindowTheme(hWnd) {
 ; 的任何选项或时序。
 class ApplicationWindowPresenter {
     static AutomationHidden := false
+    static PresentingHwnd := 0
 
     static SetAutomationHidden(hidden) {
         this.AutomationHidden := !!hidden
     }
 
-    static Show(guiObj, options := "") {
+    static Show(guiObj, options := "", beforeReveal := "") {
         if !IsObject(guiObj)
             return false
         showOptions := UiScaleService.ScaleShowOptions(options)
-        if this.AutomationHidden
-            && !RegExMatch(showOptions, "i)(^|\s)Hide(?:\s|$)")
+        hasHide := RegExMatch(showOptions, "i)(^|\s)Hide(?:\s|$)") != 0
+        if this.AutomationHidden && !hasHide {
             showOptions := Trim("Hide " showOptions)
-        guiObj.Show(showOptions)
-        UiScaleService.ApplyWindow(guiObj)
-        if RegExMatch(showOptions, "i)(^|\s)AutoSize(?:\s|$)")
+            hasHide := true
+        }
+        if hasHide {
             guiObj.Show(showOptions)
-        if !RegExMatch(showOptions, "i)(^|\s)Hide(?:\s|$)") {
-            RefreshRoundedButtonsAfterShow(guiObj)
-            expectedHwnd := guiObj.Hwnd
-            SetTimer(ObjBindMethod(this, "RefreshPresentedWindow",
-                guiObj, expectedHwnd), -1)
+            UiScaleService.ApplyWindow(guiObj)
+            if IsObject(beforeReveal)
+                beforeReveal.Call()
+            return true
+        }
+        hwnd := guiObj.Hwnd
+        hasNoActivate := RegExMatch(showOptions,
+            "i)(^|\s)NoActivate(?:\s|$)") != 0
+        hasAutoSize := RegExMatch(showOptions,
+            "i)(^|\s)AutoSize(?:\s|$)") != 0
+        noActivateOptions := hasNoActivate
+            ? showOptions : Trim("NoActivate " showOptions)
+        ; 先在 DWM 遮蔽态以 NoActivate 映射并批量完成缩放与重绘，再单帧揭示并直接激活，
+        ; 避免 Gui.Show 内部的焦点重试等待以及未缩放控件先行露出的二次跳变。
+        cloakApplied := FirstVisibleWindowPresenter.SetCloaked(hwnd, true)
+        try {
+            guiObj.Show(noActivateOptions)
+            UiScaleService.ApplyWindow(guiObj)
+            if hasAutoSize
+                guiObj.Show(noActivateOptions)
+            if IsObject(beforeReveal)
+                beforeReveal.Call()
+            DllCall("user32\RedrawWindow", "Ptr", hwnd, "Ptr", 0,
+                "Ptr", 0, "UInt", Win32.RDW_LAYOUT_REFRESH, "Int")
+        } finally {
+            if cloakApplied
+                FirstVisibleWindowPresenter.SetCloaked(hwnd, false)
+        }
+        if !hasNoActivate {
+            this.PresentingHwnd := hwnd
+            try this.ActivateWindowFast(hwnd)
+            finally this.PresentingHwnd := 0
+        }
+        expectedHwnd := hwnd
+        SetTimer(ObjBindMethod(this, "RefreshPresentedWindow",
+            guiObj, expectedHwnd), -1)
+        return true
+    }
+
+    static ActivateWindowFast(hwnd) {
+        if !hwnd || !DllCall("user32\IsWindow", "Ptr", hwnd, "Int")
+            return false
+        DllCall("user32\SetActiveWindow", "Ptr", hwnd, "Ptr")
+        foreground := DllCall("user32\GetForegroundWindow", "Ptr")
+        foregroundPid := 0
+        if foreground
+            DllCall("user32\GetWindowThreadProcessId", "Ptr", foreground,
+                "UInt*", &foregroundPid, "UInt")
+        if !foreground || foregroundPid == DllCall(
+                "kernel32\GetCurrentProcessId", "UInt")
+            DllCall("user32\SetForegroundWindow", "Ptr", hwnd, "Int")
+        focused := DllCall("user32\GetFocus", "Ptr")
+        if !focused || (focused != hwnd && DllCall("user32\GetAncestor",
+                "Ptr", focused, "UInt", 2, "Ptr") != hwnd) {
+            firstTabStop := DllCall("user32\GetNextDlgTabItem", "Ptr", hwnd,
+                "Ptr", 0, "Int", false, "Ptr")
+            DllCall("user32\SetFocus", "Ptr",
+                firstTabStop ? firstTabStop : hwnd, "Ptr")
         }
         return true
     }
@@ -63,16 +117,13 @@ class ApplicationWindowPresenter {
             || !DllCall("user32\IsWindowVisible", "Ptr", expectedHwnd,
                 "Int")
             return false
-        ; Show 返回时 Windows 偶尔尚未完成首帧布局。下一消息循环先让父窗口
-        ; 及子控件整体失效，再重绘 owner-draw 按钮，避免按钮停留为白色底块。
-        DllCall("user32\RedrawWindow", "Ptr", expectedHwnd, "Ptr", 0,
-            "Ptr", 0, "UInt", Win32.RDW_LAYOUT_REFRESH, "Int")
+        ; 首次展示已在遮蔽态完成整窗同步绘制，此处仅补刷可见圆角按钮以兜底极少数显卡驱动延迟。
         return RedrawVisibleRoundedButtonsForWindow(expectedHwnd)
     }
 }
 
-ShowApplicationWindow(guiObj, options := "") {
-    return ApplicationWindowPresenter.Show(guiObj, options)
+ShowApplicationWindow(guiObj, options := "", beforeReveal := "") {
+    return ApplicationWindowPresenter.Show(guiObj, options, beforeReveal)
 }
 
 RefreshRoundedButtonsAfterShow(guiObj) {
@@ -119,6 +170,8 @@ OnApplicationWindowActivated(wParam, lParam, message, hwnd) {
         "UInt", 2, "Ptr")
     if !rootHwnd
         rootHwnd := hwnd
+    if rootHwnd == ApplicationWindowPresenter.PresentingHwnd
+        return
     processId := 0
     DllCall("user32\GetWindowThreadProcessId", "Ptr", rootHwnd,
         "UInt*", &processId, "UInt")
@@ -149,6 +202,47 @@ InitializeApplicationWindow(guiObj, fontOptions := "s10",
     return true
 }
 
+class CachedApplicationIconStore {
+    static Entries := Map()
+
+    static AcquirePair(iconPath, smallWidth, smallHeight, bigWidth,
+        bigHeight) {
+        cacheKey := StrLower(iconPath) "|" smallWidth "x" smallHeight "|"
+            . bigWidth "x" bigHeight
+        if !this.Entries.Has(cacheKey) {
+            baseSmall := DllCall("user32\LoadImage", "Ptr", 0,
+                "Str", iconPath, "UInt", 1, "Int", smallWidth,
+                "Int", smallHeight, "UInt", 0x00000010, "Ptr")
+            baseBig := DllCall("user32\LoadImage", "Ptr", 0,
+                "Str", iconPath, "UInt", 1, "Int", bigWidth,
+                "Int", bigHeight, "UInt", 0x00000010, "Ptr")
+            if !baseSmall || !baseBig {
+                DestroyIconHandles([baseSmall, baseBig])
+                return 0
+            }
+            this.Entries[cacheKey] := {Small: baseSmall, Big: baseBig}
+        }
+        cached := this.Entries[cacheKey]
+        clonedSmall := DllCall("user32\CopyIcon", "Ptr", cached.Small, "Ptr")
+        clonedBig := DllCall("user32\CopyIcon", "Ptr", cached.Big, "Ptr")
+        if !clonedSmall || !clonedBig {
+            DestroyIconHandles([clonedSmall, clonedBig])
+            return 0
+        }
+        return {Small: clonedSmall, Big: clonedBig}
+    }
+
+    static Clear() {
+        for _, entry in this.Entries
+            DestroyIconHandles([entry.Small, entry.Big])
+        this.Entries.Clear()
+    }
+}
+
+ReleaseCachedApplicationIcons() {
+    CachedApplicationIconStore.Clear()
+}
+
 SetWindowIcon(hWnd, iconPath) {
     if !hWnd || !DllCall("user32\IsWindow", "Ptr", hWnd, "Int")
         || !FileExist(iconPath)
@@ -157,13 +251,13 @@ SetWindowIcon(hWnd, iconPath) {
     hIconSmall := 0
     hIconBig := 0
     try {
-        ; 两个尺寸必须都加载成功后才替换，避免窗口继续引用已被释放的旧图标。
-        hIconSmall := DllCall("user32\LoadImage", "Ptr", 0, "Str", iconPath,
-            "UInt", 1, "Int", SysGet(49), "Int", SysGet(50),
-            "UInt", 0x00000010, "Ptr")
-        hIconBig := DllCall("user32\LoadImage", "Ptr", 0, "Str", iconPath,
-            "UInt", 1, "Int", SysGet(11), "Int", SysGet(12),
-            "UInt", 0x00000010, "Ptr")
+        ; 复用进程内解码过的应用图标模板并按窗口复制独立句柄，避免每次弹窗读盘解析 ICO。
+        pair := CachedApplicationIconStore.AcquirePair(iconPath,
+            SysGet(49), SysGet(50), SysGet(11), SysGet(12))
+        if pair {
+            hIconSmall := pair.Small
+            hIconBig := pair.Big
+        }
     } catch {
         DestroyIconHandles([hIconSmall, hIconBig])
         return false
@@ -1712,7 +1806,8 @@ StatusIconVisualScale(statusKind) {
 GetMainStatusIconVerticalOffset(iconResources) {
     try {
         textCenterDelta := TextVisualAlignment.MeasureFontInkCenterDelta(
-            LocalizationService.GetUiFontName(), 12, 400,
+            LocalizationService.GetUiFontName(),
+            12 * UiScaleService.GetFactor(), 400,
             iconResources.MainDpi,
             Trim(StrReplace(Tr("✅ 运行中"), "✅", "")))
         return Round(textCenterDelta)
@@ -1735,10 +1830,13 @@ AddMainStatusIcons(imageList, statusIconIndices) {
         centerY + verticalOffset))
     iconIndexByResource := Map()
     iconIndexByResource.CaseSense := "Off"
+    colorRoles := StatusIconColorRoles()
     for statusKind, resourceFile in StatusIconResourceFiles() {
-        if iconIndexByResource.Has(resourceFile) {
+        resourceSlotKey := resourceFile "|"
+            . (colorRoles.Has(statusKind) ? colorRoles[statusKind] : "")
+        if iconIndexByResource.Has(resourceSlotKey) {
             statusIconIndices[statusKind] :=
-                iconIndexByResource[resourceFile]
+                iconIndexByResource[resourceSlotKey]
             continue
         }
         visualSize := Min(iconResources.MainIconCellPixelSize - 2,
@@ -1761,7 +1859,7 @@ AddMainStatusIcons(imageList, statusIconIndices) {
                 try DllCall("user32\DestroyIcon", "Ptr", statusIcon)
         }
         statusIconIndices[statusKind] := iconIndex
-        iconIndexByResource[resourceFile] := iconIndex
+        iconIndexByResource[resourceSlotKey] := iconIndex
     }
 }
 
@@ -1775,7 +1873,11 @@ RefreshMainStatusIconAlignment() {
         return false
     iconResources := App.iconResources
     glyphSize := Max(16, Round(20 * iconResources.MainDpi / 96))
+    centerY := Floor((iconResources.MainIconCellPixelSize - glyphSize) / 2)
     verticalOffset := GetMainStatusIconVerticalOffset(iconResources)
+    statusIconY := Max(0, Min(
+        iconResources.MainIconCellPixelSize - glyphSize,
+        centerY + verticalOffset))
     replacedIndices := Map()
     succeeded := true
     redrawSuspended := false
@@ -1796,7 +1898,7 @@ RefreshMainStatusIconAlignment() {
                 (iconResources.MainIconCellPixelSize - visualSize) / 2)
             visualOffsetY := Max(0, Min(
                 iconResources.MainIconCellPixelSize - visualSize,
-                visualCenterY + verticalOffset))
+                visualCenterY + (statusIconY - centerY)))
             statusIcon := CreateStatusResourceIcon(statusKind, visualSize,
                 iconResources.MainIconCellPixelSize, visualOffsetY)
             if !statusIcon {
@@ -2546,7 +2648,7 @@ ApplyDarkListViewTheme(hLV) {
     try DllCall("user32\InvalidateRect", "Ptr", hLV, "Ptr", 0, "Int", 1)
 }
 
-ApplyDarkControlTheme(hCtrl, themeName := "") {
+ApplyDarkControlTheme(hCtrl, themeName := "", redrawNow := true) {
     if !hCtrl || !DllCall("user32\IsWindow", "Ptr", hCtrl, "Int")
         return false
     if (VerCompare(A_OSVersion, "10.0.17763") < 0)
@@ -2560,9 +2662,10 @@ ApplyDarkControlTheme(hCtrl, themeName := "") {
     themeApplied := false
     try themeApplied := DllCall("uxtheme\SetWindowTheme", "Ptr", hCtrl,
         "Str", themeName, "Ptr", 0, "Int") == 0
-    ; 主题切换会影响边框、箭头和滚动条；一次性重绘整个控件树，避免局部残留亮色。
-    try DllCall("user32\RedrawWindow", "Ptr", hCtrl, "Ptr", 0,
-        "Ptr", 0, "UInt", 0x485, "Int")
+    ; 窗口已可见时一次性重绘控件树以更新边框和滚动条；遮蔽或隐藏构建期交由首次揭示统一绘制。
+    if redrawNow && DllCall("user32\IsWindowVisible", "Ptr", hCtrl, "Int")
+        try DllCall("user32\RedrawWindow", "Ptr", hCtrl, "Ptr", 0,
+            "Ptr", 0, "UInt", 0x485, "Int")
     return themeApplied
 }
 
@@ -2608,16 +2711,111 @@ AddComboBoxDisplayPadding(items) {
 
 class DarkComboBoxListThemeRegistry {
     static ListHandles := Map()
+    static SubclassedLists := Map()
+    static ComboHandles := Map()
+    static ComboStates := Map()
     static MessageRegistered := false
+    static ComboSubclassId := 0x44434258 ; 下拉框子类标识 "DCBX"
+    static ListSubclassId := 0x4443424C  ; 弹出列表子类标识 "DCBL"
+    static ComboCallbackPtr := 0
+    static ListCallbackPtr := 0
     static BackgroundColorRef := 0x262525
     static TextColorRef := 0xFFFFFF
+
+    static EnsureCallbacks() {
+        if !this.ComboCallbackPtr {
+            try this.ComboCallbackPtr := CallbackCreate(
+                DarkComboBoxControlSubclassProc, "", 6)
+            catch
+                this.ComboCallbackPtr := 0
+        }
+        if !this.ListCallbackPtr {
+            try this.ListCallbackPtr := CallbackCreate(
+                DarkComboBoxListSubclassProc, "", 6)
+            catch
+                this.ListCallbackPtr := 0
+        }
+        return this.ComboCallbackPtr != 0 && this.ListCallbackPtr != 0
+    }
+
+    static RegisterCombo(hCombo) {
+        if !hCombo || !DllCall("user32\IsWindow", "Ptr", hCombo, "Int")
+            return false
+        this.PruneDestroyedCombos()
+        this.ComboHandles[hCombo] := true
+        if !this.ComboStates.Has(hCombo) {
+            subclassed := false
+            if this.EnsureCallbacks() {
+                subclassed := DllCall("comctl32\SetWindowSubclass",
+                    "Ptr", hCombo, "Ptr", this.ComboCallbackPtr,
+                    "UPtr", this.ComboSubclassId, "UPtr", 0, "Int") != 0
+            }
+            this.ComboStates[hCombo] := {
+                Hot: false,
+                Dropped: false,
+                Subclassed: subclassed
+            }
+        }
+        return true
+    }
+
+    static UnregisterCombo(hCombo) {
+        if !hCombo
+            return
+        if this.ComboHandles.Has(hCombo)
+            this.ComboHandles.Delete(hCombo)
+        if this.ComboStates.Has(hCombo) {
+            state := this.ComboStates[hCombo]
+            this.ComboStates.Delete(hCombo)
+            if state.Subclassed && this.ComboCallbackPtr
+                && DllCall("user32\IsWindow", "Ptr", hCombo, "Int") {
+                DllCall("comctl32\RemoveWindowSubclass", "Ptr", hCombo,
+                    "Ptr", this.ComboCallbackPtr,
+                    "UPtr", this.ComboSubclassId, "Int")
+            }
+        }
+    }
+
+    static HandleComboDestroyed(hCombo) {
+        if this.ComboHandles.Has(hCombo)
+            this.ComboHandles.Delete(hCombo)
+        if this.ComboStates.Has(hCombo)
+            this.ComboStates.Delete(hCombo)
+        if hCombo && this.ComboCallbackPtr
+            && DllCall("user32\IsWindow", "Ptr", hCombo, "Int") {
+            DllCall("comctl32\RemoveWindowSubclass", "Ptr", hCombo,
+                "Ptr", this.ComboCallbackPtr,
+                "UPtr", this.ComboSubclassId, "Int")
+        }
+    }
+
+    static PruneDestroyedCombos() {
+        stale := []
+        for comboHwnd in this.ComboHandles {
+            if !DllCall("user32\IsWindow", "Ptr", comboHwnd, "Int")
+                stale.Push(comboHwnd)
+        }
+        for comboHwnd in stale {
+            this.ComboHandles.Delete(comboHwnd)
+            if this.ComboStates.Has(comboHwnd)
+                this.ComboStates.Delete(comboHwnd)
+        }
+    }
 
     static Register(hList, hCombo) {
         if !hList || !hCombo
             || !DllCall("user32\IsWindow", "Ptr", hList, "Int")
             || !DllCall("user32\IsWindow", "Ptr", hCombo, "Int")
             return false
+        this.RegisterCombo(hCombo)
         this.ListHandles[hList] := hCombo
+        if !this.SubclassedLists.Has(hList) && this.EnsureCallbacks() {
+            if DllCall("comctl32\SetWindowSubclass", "Ptr", hList,
+                    "Ptr", this.ListCallbackPtr,
+                    "UPtr", this.ListSubclassId, "UPtr", 0, "Int") {
+                this.SubclassedLists[hList] := true
+            }
+        }
         if !this.MessageRegistered {
             OnMessage(0x0134, ObjBindMethod(this, "HandleListColor"))
             this.MessageRegistered := true
@@ -2626,12 +2824,550 @@ class DarkComboBoxListThemeRegistry {
     }
 
     static Unregister(hList) {
-        if hList && this.ListHandles.Has(hList)
+        if !hList
+            return
+        if this.ListHandles.Has(hList)
             this.ListHandles.Delete(hList)
+        if this.SubclassedLists.Has(hList) {
+            this.SubclassedLists.Delete(hList)
+            if this.ListCallbackPtr
+                && DllCall("user32\IsWindow", "Ptr", hList, "Int") {
+                DllCall("comctl32\RemoveWindowSubclass", "Ptr", hList,
+                    "Ptr", this.ListCallbackPtr,
+                    "UPtr", this.ListSubclassId, "Int")
+            }
+        }
+    }
+
+    static HandleListDestroyed(hList) {
+        if this.ListHandles.Has(hList)
+            this.ListHandles.Delete(hList)
+        if this.SubclassedLists.Has(hList)
+            this.SubclassedLists.Delete(hList)
+        if hList && this.ListCallbackPtr
+            && DllCall("user32\IsWindow", "Ptr", hList, "Int") {
+            DllCall("comctl32\RemoveWindowSubclass", "Ptr", hList,
+                "Ptr", this.ListCallbackPtr,
+                "UPtr", this.ListSubclassId, "Int")
+        }
     }
 
     static IsRegistered(hList) {
         return hList && this.ListHandles.Has(hList)
+    }
+
+    static HandleMeasureItem(lParam, parentHwnd := 0) {
+        if !lParam || NumGet(lParam, 0, "UInt") != Win32.ODT_COMBOBOX
+            return ""
+        dpi := parentHwnd && DllCall("user32\IsWindow", "Ptr", parentHwnd, "Int")
+            ? DllCall("user32\GetDpiForWindow", "Ptr", parentHwnd, "UInt")
+            : 96
+        if !dpi
+            dpi := 96
+        ; 控件创建期尚未设置最终缩放字体，先提供按窗口 DPI 对齐的基准行高，随后由 SyncItemHeights 精确同步。
+        NumPut("UInt", Max(18, Round(20 * dpi / 96)), lParam, 16)
+        return 1
+    }
+
+    static SyncItemHeights(hCombo) {
+        if !hCombo || !DllCall("user32\IsWindow", "Ptr", hCombo, "Int")
+            return false
+        dpi := DllCall("user32\GetDpiForWindow", "Ptr", hCombo, "UInt")
+        if !dpi
+            dpi := 96
+        textHeight := 0
+        fontHandle := SendMessage(Win32.WM_GETFONT, 0, 0, hCombo)
+        hdc := DllCall("user32\GetDC", "Ptr", hCombo, "Ptr")
+        if hdc {
+            previousFont := fontHandle ? DllCall("gdi32\SelectObject",
+                "Ptr", hdc, "Ptr", fontHandle, "Ptr") : 0
+            try {
+                metrics := Buffer(60, 0)
+                if DllCall("gdi32\GetTextMetricsW", "Ptr", hdc,
+                        "Ptr", metrics, "Int") {
+                    textHeight := NumGet(metrics, 0, "Int")
+                        + NumGet(metrics, 16, "Int")
+                }
+            } finally {
+                if previousFont
+                    DllCall("gdi32\SelectObject", "Ptr", hdc,
+                        "Ptr", previousFont, "Ptr")
+                DllCall("user32\ReleaseDC", "Ptr", hCombo, "Ptr", hdc)
+            }
+        }
+        if textHeight <= 0
+            textHeight := Max(16, Round(19 * dpi * UiScaleService.Factor / 96))
+        fieldHeight := Max(18, textHeight + Max(2, Round(2 * dpi / 96)))
+        listItemHeight := Max(fieldHeight,
+            textHeight + Max(4, Round(6 * dpi / 96)))
+        if SendMessage(Win32.CB_GETITEMHEIGHT, -1, 0, hCombo) != fieldHeight
+            SendMessage(Win32.CB_SETITEMHEIGHT, -1, fieldHeight, hCombo)
+        if SendMessage(Win32.CB_GETITEMHEIGHT, 0, 0, hCombo) != listItemHeight
+            SendMessage(Win32.CB_SETITEMHEIGHT, 0, listItemHeight, hCombo)
+        this.SyncPopupScrollState(hCombo)
+        return true
+    }
+
+    static SyncPopupScrollState(hCombo, hList := 0, visibleRows := 0) {
+        if !hCombo || !DllCall("user32\IsWindow", "Ptr", hCombo, "Int")
+            return false
+        if !hList
+            hList := GetComboBoxThemeHandles(hCombo).List
+        if !hList || !DllCall("user32\IsWindow", "Ptr", hList, "Int")
+            return false
+        itemCount := SendMessage(0x0146, 0, 0, hCombo) ; CB_GETCOUNT：读取总项数
+        if itemCount <= 0
+            return false
+        if visibleRows <= 0 {
+            minVisible := SendMessage(0x1702, 0, 0, hCombo) ; CB_GETMINVISIBLE：读取最大可见行数
+            maxRows := minVisible > 0 ? minVisible : 30
+            visibleRows := Max(1, Min(itemCount, maxRows))
+        }
+        if itemCount <= visibleRows {
+            DllCall("user32\ShowScrollBar", "Ptr", hList, "Int", 1,
+                "Int", false, "Int")
+            if SendMessage(Win32.CB_GETTOPINDEX, 0, 0, hCombo) != 0
+                SendMessage(Win32.CB_SETTOPINDEX, 0, 0, hCombo)
+        } else {
+            DllCall("user32\ShowScrollBar", "Ptr", hList, "Int", 1,
+                "Int", true, "Int")
+            currentTop := SendMessage(Win32.CB_GETTOPINDEX, 0, 0, hCombo)
+            maxTop := itemCount - visibleRows
+            if currentTop > maxTop
+                SendMessage(Win32.CB_SETTOPINDEX, maxTop, 0, hCombo)
+        }
+        return true
+    }
+
+    static HandleListWindowPosChanging(hList, lParam) {
+        if !lParam || !this.ListHandles.Has(hList)
+            return
+        hCombo := this.ListHandles[hList]
+        if !hCombo || !DllCall("user32\IsWindow", "Ptr", hCombo, "Int")
+            return
+        flagsOffset := 2 * A_PtrSize + 16
+        cyOffset := 2 * A_PtrSize + 12
+        yOffset := 2 * A_PtrSize + 4
+        flags := NumGet(lParam, flagsOffset, "UInt")
+        itemCount := SendMessage(0x0146, 0, 0, hCombo)
+        itemHeight := SendMessage(Win32.CB_GETITEMHEIGHT, 0, 0, hCombo)
+        if itemCount <= 0 || itemHeight <= 0
+            return
+        minVisible := SendMessage(0x1702, 0, 0, hCombo)
+        maxRows := minVisible > 0 ? minVisible : 30
+        desiredRows := Max(1, Min(itemCount, maxRows))
+        if !(flags & 0x0001) { ; 非 SWP_NOSIZE 时将弹出高度对齐为整行倍数，消除底部多余空白
+            style := DllCall("user32\GetWindowLongPtrW", "Ptr", hList,
+                "Int", -16, "Ptr")
+            exStyle := DllCall("user32\GetWindowLongPtrW", "Ptr", hList,
+                "Int", -20, "Ptr")
+            adjustRect := Buffer(16, 0)
+            DllCall("user32\AdjustWindowRectEx", "Ptr", adjustRect,
+                "UInt", style & ~0x00200000, "Int", 0, "UInt", exStyle, "Int")
+            ncHeight := NumGet(adjustRect, 12, "Int")
+                - NumGet(adjustRect, 4, "Int")
+            comboRect := Buffer(16, 0)
+            DllCall("user32\GetWindowRect", "Ptr", hCombo,
+                "Ptr", comboRect, "Int")
+            comboTop := NumGet(comboRect, 4, "Int")
+            proposedY := NumGet(lParam, yOffset, "Int")
+            openingAbove := !(flags & 0x0002) && proposedY < comboTop
+            maxMonitorRows := desiredRows
+            monitor := DllCall("user32\MonitorFromWindow", "Ptr", hCombo,
+                "UInt", 2, "Ptr")
+            monitorInfo := Buffer(40, 0)
+            NumPut("UInt", 40, monitorInfo, 0)
+            if monitor && DllCall("user32\GetMonitorInfoW", "Ptr", monitor,
+                    "Ptr", monitorInfo, "Int") {
+                workTop := NumGet(monitorInfo, 24, "Int")
+                workBottom := NumGet(monitorInfo, 32, "Int")
+                availablePx := openingAbove
+                    ? (comboTop - workTop - ncHeight)
+                    : (workBottom - proposedY - ncHeight)
+                maxMonitorRows := Max(1, Floor(availablePx / itemHeight))
+            }
+            visibleRows := Min(desiredRows, maxMonitorRows)
+            exactCy := visibleRows * itemHeight + ncHeight
+            if openingAbove
+                NumPut("Int", comboTop - exactCy, lParam, yOffset)
+            NumPut("Int", exactCy, lParam, cyOffset)
+            this.SyncPopupScrollState(hCombo, hList, visibleRows)
+        } else if (flags & 0x0040) { ; SWP_SHOWWINDOW 阶段再次兜底修正滚动条与顶部索引
+            clientRect := Buffer(16, 0)
+            visibleRows := desiredRows
+            if DllCall("user32\GetClientRect", "Ptr", hList,
+                    "Ptr", clientRect, "Int") {
+                clientRows := Floor(NumGet(clientRect, 12, "Int") / itemHeight)
+                if clientRows >= 1
+                    visibleRows := Min(desiredRows, clientRows)
+            }
+            this.SyncPopupScrollState(hCombo, hList, visibleRows)
+        }
+    }
+
+    static HandleListShowWindow(hList, shown) {
+        if !this.ListHandles.Has(hList)
+            return
+        hCombo := this.ListHandles[hList]
+        if this.ComboStates.Has(hCombo)
+            this.ComboStates[hCombo].Dropped := !!shown
+        if hCombo && DllCall("user32\IsWindow", "Ptr", hCombo, "Int")
+            DllCall("user32\InvalidateRect", "Ptr", hCombo, "Ptr", 0, "Int", 0)
+    }
+
+    static GetItemText(hCombo, itemId) {
+        if itemId == 0xFFFFFFFF || !hCombo
+            || !DllCall("user32\IsWindow", "Ptr", hCombo, "Int")
+            return ""
+        textLength := SendMessage(Win32.CB_GETLBTEXTLEN, itemId, 0, hCombo)
+        if textLength <= 0
+            return ""
+        textBuffer := Buffer((textLength + 1) * 2, 0)
+        if SendMessage(Win32.CB_GETLBTEXT, itemId, textBuffer.Ptr, hCombo) < 0
+            return ""
+        return Trim(StrGet(textBuffer, "UTF-16"), GetComboBoxDisplayPadding())
+    }
+
+    static GetCollapsedVisualColors(hCombo, forceDropped := false,
+            forceDisabled := false) {
+        dark := UiThemeService.IsDark()
+        isDisabled := forceDisabled || (hCombo
+            && DllCall("user32\IsWindow", "Ptr", hCombo, "Int")
+            && !DllCall("user32\IsWindowEnabled", "Ptr", hCombo, "Int"))
+        state := this.ComboStates.Has(hCombo)
+            ? this.ComboStates[hCombo] : {Hot: false, Dropped: false}
+        isDropped := !isDisabled && (forceDropped || state.Dropped
+            || (hCombo && DllCall("user32\IsWindow", "Ptr", hCombo, "Int")
+                && SendMessage(Win32.CB_GETDROPPEDSTATE, 0, 0, hCombo) != 0))
+        isHot := !isDisabled && !isDropped && state.Hot
+        ; 未点击展开时保持低调分隔线边框，不随初始默认焦点高亮；仅在点击展开时显示主题强调边框。
+        if isDisabled {
+            return {
+                Parent: UiThemeService.Color("Window"),
+                Fill: UiThemeService.Color("Surface"),
+                Border: UiThemeService.Color("Divider"),
+                Text: UiThemeService.Color("DisabledText"),
+                Chevron: UiThemeService.Color("DisabledText")
+            }
+        }
+        if isDropped {
+            return {
+                Parent: UiThemeService.Color("Window"),
+                Fill: UiThemeService.Color("Input"),
+                Border: dark ? "005A9E" : UiThemeService.Color("TabActive"),
+                Text: UiThemeService.Color("Text"),
+                Chevron: UiThemeService.Color("Text")
+            }
+        }
+        if isHot {
+            return {
+                Parent: UiThemeService.Color("Window"),
+                Fill: dark ? "2D2D30" : UiThemeService.Color("Surface"),
+                Border: dark ? "4D4D50" : "94A3B8",
+                Text: UiThemeService.Color("Text"),
+                Chevron: UiThemeService.Color("Text")
+            }
+        }
+        return {
+            Parent: UiThemeService.Color("Window"),
+            Fill: UiThemeService.Color("Input"),
+            Border: UiThemeService.Color("Divider"),
+            Text: UiThemeService.Color("Text"),
+            Chevron: UiThemeService.Color("MutedText")
+        }
+    }
+
+    static FillSolidRect(hdc, left, top, right, bottom, colorHex) {
+        if right <= left || bottom <= top
+            return
+        rect := Buffer(16, 0)
+        NumPut("Int", left, "Int", top, "Int", right, "Int", bottom, rect)
+        DllCall("gdi32\SetDCBrushColor", "Ptr", hdc,
+            "UInt", ColorRefFromHex(colorHex))
+        DllCall("user32\FillRect", "Ptr", hdc, "Ptr", rect,
+            "Ptr", DllCall("gdi32\GetStockObject", "Int", 18, "Ptr"))
+    }
+
+    static DrawCollapsedSurfaceAndChevron(hdc, left, top, right, bottom, dpi,
+            colors, drawChevron := true) {
+        width := right - left
+        height := bottom - top
+        if width <= 0 || height <= 0
+            return
+        if RoundedButtonRenderer.EnsureStarted() {
+            graphics := 0
+            path := 0
+            fillBrush := 0
+            borderPen := 0
+            chevronPen := 0
+            try {
+                if !DllCall("gdiplus\GdipCreateFromHDC", "Ptr", hdc,
+                        "Ptr*", &graphics, "UInt") && graphics {
+                    DllCall("gdiplus\GdipSetSmoothingMode",
+                        "Ptr", graphics, "Int", 4)
+                    DllCall("gdiplus\GdipSetPixelOffsetMode",
+                        "Ptr", graphics, "Int", 4)
+                    DllCall("gdiplus\GdipSetCompositingQuality",
+                        "Ptr", graphics, "Int", 2)
+                    this.FillSolidRect(hdc, left, top, right, bottom,
+                        colors.Parent)
+                    strokeWidth := Max(1.0, Round(dpi / 96))
+                    radius := Max(3.0, Round(4 * dpi / 96))
+                    path := RoundedButtonRenderer.CreateRoundedPath(
+                        width, height, radius, strokeWidth / 2.0, left, top)
+                    if path
+                        && !DllCall("gdiplus\GdipCreateSolidFill", "UInt",
+                            RoundedButtonRenderer.ColorToArgb(colors.Fill),
+                            "Ptr*", &fillBrush, "UInt") && fillBrush
+                        && !DllCall("gdiplus\GdipCreatePen1", "UInt",
+                            RoundedButtonRenderer.ColorToArgb(colors.Border),
+                            "Float", strokeWidth, "Int", 2,
+                            "Ptr*", &borderPen, "UInt") && borderPen {
+                        DllCall("gdiplus\GdipFillPath", "Ptr", graphics,
+                            "Ptr", fillBrush, "Ptr", path)
+                        DllCall("gdiplus\GdipDrawPath", "Ptr", graphics,
+                            "Ptr", borderPen, "Ptr", path)
+                        if drawChevron {
+                            chevronStroke := Max(1.2, 1.4 * dpi / 96)
+                            if !DllCall("gdiplus\GdipCreatePen1", "UInt",
+                                    RoundedButtonRenderer.ColorToArgb(
+                                        colors.Chevron),
+                                    "Float", chevronStroke, "Int", 2,
+                                    "Ptr*", &chevronPen, "UInt")
+                                    && chevronPen {
+                                DllCall("gdiplus\GdipSetPenStartCap",
+                                    "Ptr", chevronPen, "Int", 2)
+                                DllCall("gdiplus\GdipSetPenEndCap",
+                                    "Ptr", chevronPen, "Int", 2)
+                                DllCall("gdiplus\GdipSetPenLineJoin",
+                                    "Ptr", chevronPen, "Int", 2)
+                                cx := right - Max(12.0, 14.0 * dpi / 96)
+                                cy := top + height / 2.0
+                                armX := Max(3.5, 4.5 * dpi / 96)
+                                armY := Max(2.0, 2.5 * dpi / 96)
+                                points := Buffer(24, 0)
+                                NumPut("Float", cx - armX,
+                                    "Float", cy - armY * 0.5,
+                                    "Float", cx,
+                                    "Float", cy + armY * 0.5,
+                                    "Float", cx + armX,
+                                    "Float", cy - armY * 0.5, points)
+                                DllCall("gdiplus\GdipDrawLines",
+                                    "Ptr", graphics, "Ptr", chevronPen,
+                                    "Ptr", points, "Int", 3)
+                            }
+                        }
+                        return
+                    }
+                }
+            } finally {
+                if chevronPen
+                    DllCall("gdiplus\GdipDeletePen", "Ptr", chevronPen)
+                if borderPen
+                    DllCall("gdiplus\GdipDeletePen", "Ptr", borderPen)
+                if fillBrush
+                    DllCall("gdiplus\GdipDeleteBrush", "Ptr", fillBrush)
+                if path
+                    DllCall("gdiplus\GdipDeletePath", "Ptr", path)
+                if graphics
+                    DllCall("gdiplus\GdipDeleteGraphics", "Ptr", graphics)
+            }
+        }
+        borderPx := Max(1, Round(dpi / 96))
+        this.FillSolidRect(hdc, left, top, right, bottom, colors.Border)
+        this.FillSolidRect(hdc, left + borderPx, top + borderPx,
+            right - borderPx, bottom - borderPx, colors.Fill)
+    }
+
+    static PaintCollapsedComboBox(hCombo, hdc) {
+        if !hCombo || !hdc || !DllCall("user32\IsWindow", "Ptr", hCombo, "Int")
+            return false
+        clientRect := Buffer(16, 0)
+        if !DllCall("user32\GetClientRect", "Ptr", hCombo,
+                "Ptr", clientRect, "Int")
+            return false
+        width := NumGet(clientRect, 8, "Int")
+        height := NumGet(clientRect, 12, "Int")
+        if width <= 0 || height <= 0
+            return false
+        dpi := DllCall("user32\GetDpiForWindow", "Ptr", hCombo, "UInt")
+        if !dpi
+            dpi := 96
+        colors := this.GetCollapsedVisualColors(hCombo)
+        selectedIndex := SendMessage(0x0147, 0, 0, hCombo) ; CB_GETCURSEL：读取当前选中项
+        itemText := selectedIndex >= 0
+            ? this.GetItemText(hCombo, selectedIndex) : ""
+        leftPadding := Max(6, Round(9 * dpi / 96))
+        rightPadding := Max(24, Round(28 * dpi / 96))
+        memoryDc := DllCall("gdi32\CreateCompatibleDC", "Ptr", hdc, "Ptr")
+        bitmap := memoryDc ? DllCall("gdi32\CreateCompatibleBitmap",
+            "Ptr", hdc, "Int", width, "Int", height, "Ptr") : 0
+        previousBitmap := bitmap ? DllCall("gdi32\SelectObject",
+            "Ptr", memoryDc, "Ptr", bitmap, "Ptr") : 0
+        targetDc := bitmap ? memoryDc : hdc
+        try {
+            this.DrawCollapsedSurfaceAndChevron(targetDc, 0, 0, width, height,
+                dpi, colors, true)
+            this.DrawItemText(targetDc, hCombo, itemText, leftPadding, 0,
+                width - rightPadding, height, colors.Text)
+            if bitmap {
+                DllCall("gdi32\BitBlt", "Ptr", hdc, "Int", 0, "Int", 0,
+                    "Int", width, "Int", height, "Ptr", memoryDc,
+                    "Int", 0, "Int", 0, "UInt", 0x00CC0020, "Int")
+            }
+        } finally {
+            if previousBitmap
+                DllCall("gdi32\SelectObject", "Ptr", memoryDc,
+                    "Ptr", previousBitmap, "Ptr")
+            if bitmap
+                DllCall("gdi32\DeleteObject", "Ptr", bitmap)
+            if memoryDc
+                DllCall("gdi32\DeleteDC", "Ptr", memoryDc)
+        }
+        return true
+    }
+
+    static DrawItemText(hdc, hCombo, text, left, top, right, bottom,
+            colorHex) {
+        if text == "" || right <= left || bottom <= top
+            return
+        fontHandle := hCombo && DllCall("user32\IsWindow", "Ptr", hCombo, "Int")
+            ? SendMessage(Win32.WM_GETFONT, 0, 0, hCombo) : 0
+        previousFont := fontHandle ? DllCall("gdi32\SelectObject", "Ptr", hdc,
+            "Ptr", fontHandle, "Ptr") : 0
+        previousMode := DllCall("gdi32\SetBkMode", "Ptr", hdc, "Int", 1, "Int")
+        previousColor := DllCall("gdi32\SetTextColor", "Ptr", hdc,
+            "UInt", ColorRefFromHex(colorHex), "UInt")
+        try {
+            textRect := Buffer(16, 0)
+            NumPut("Int", left, "Int", top, "Int", right, "Int", bottom,
+                textRect)
+            ; DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS：单行垂直居中并在超长时显示省略号。
+            DllCall("user32\DrawTextW", "Ptr", hdc, "Str", text, "Int", -1,
+                "Ptr", textRect, "UInt", 0x00008824, "Int")
+        } finally {
+            DllCall("gdi32\SetTextColor", "Ptr", hdc, "UInt", previousColor)
+            DllCall("gdi32\SetBkMode", "Ptr", hdc, "Int", previousMode)
+            if previousFont
+                DllCall("gdi32\SelectObject", "Ptr", hdc,
+                    "Ptr", previousFont, "Ptr")
+        }
+    }
+
+    static GetPopupHoverBackgroundHex() {
+        return UiThemeService.IsDark()
+            ? "005A9E"
+            : UiThemeService.Color("MenuHover")
+    }
+
+    static GetPopupHoverTextHex() {
+        return UiThemeService.IsDark()
+            ? "FFFFFF"
+            : UiThemeService.Color("Text")
+    }
+
+    static DrawPopupListRow(hdc, hCombo, itemText, left, top, right, bottom,
+            dpi, isSelected, isDisabled) {
+        surfaceColor := UiThemeService.Color("Surface")
+        textColor := isDisabled
+            ? UiThemeService.Color("DisabledText")
+            : (isSelected
+                ? this.GetPopupHoverTextHex()
+                : UiThemeService.Color("Text"))
+        this.FillSolidRect(hdc, left, top, right, bottom, surfaceColor)
+        if isSelected && !isDisabled {
+            hoverColor := this.GetPopupHoverBackgroundHex()
+            horizontalInset := Max(2, Round(3 * dpi / 96))
+            verticalInset := Max(1, Round(dpi / 96))
+            radius := Max(3, Round(4 * dpi / 96))
+            if !RoundedButtonRenderer.FillRoundedRectangle(hdc,
+                    left + horizontalInset, top + verticalInset,
+                    right - horizontalInset, bottom - verticalInset,
+                    hoverColor, radius) {
+                this.FillSolidRect(hdc, left + horizontalInset,
+                    top + verticalInset, right - horizontalInset,
+                    bottom - verticalInset, hoverColor)
+            }
+        }
+        horizontalPadding := Max(6, Round(9 * dpi / 96))
+        this.DrawItemText(hdc, hCombo, itemText, left + horizontalPadding,
+            top, right - horizontalPadding, bottom, textColor)
+    }
+
+    static HandleDrawItem(lParam) {
+        if !lParam || NumGet(lParam, 0, "UInt") != Win32.ODT_COMBOBOX
+            return ""
+        itemId := NumGet(lParam, 8, "UInt")
+        itemState := NumGet(lParam, 16, "UInt")
+        itemHwndOffset := A_PtrSize == 8 ? 24 : 20
+        hdcOffset := itemHwndOffset + A_PtrSize
+        rectOffset := hdcOffset + A_PtrSize
+        hCombo := NumGet(lParam, itemHwndOffset, "Ptr")
+        hdc := NumGet(lParam, hdcOffset, "Ptr")
+        left := NumGet(lParam, rectOffset, "Int")
+        top := NumGet(lParam, rectOffset + 4, "Int")
+        right := NumGet(lParam, rectOffset + 8, "Int")
+        bottom := NumGet(lParam, rectOffset + 12, "Int")
+        if !hdc || right <= left || bottom <= top
+            return 1
+        dpi := hCombo && DllCall("user32\IsWindow", "Ptr", hCombo, "Int")
+            ? DllCall("user32\GetDpiForWindow", "Ptr", hCombo, "UInt")
+            : 96
+        if !dpi
+            dpi := 96
+        isComboEdit := (itemState & Win32.ODS_COMBOBOXEDIT) != 0
+        isSelected := (itemState & Win32.ODS_SELECTED) != 0
+        isDisabled := (itemState & Win32.ODS_DISABLED) != 0
+        if isComboEdit {
+            if hCombo
+                && DllCall("user32\WindowFromDC", "Ptr", hdc, "Ptr") == hCombo {
+                this.PaintCollapsedComboBox(hCombo, hdc)
+                return 1
+            }
+            itemText := this.GetItemText(hCombo, itemId)
+            colors := this.GetCollapsedVisualColors(hCombo, false, isDisabled)
+            this.DrawCollapsedSurfaceAndChevron(hdc, left, top, right, bottom,
+                dpi, colors, true)
+            leftPadding := Max(6, Round(9 * dpi / 96))
+            rightPadding := Max(24, Round(28 * dpi / 96))
+            this.DrawItemText(hdc, hCombo, itemText, left + leftPadding,
+                top, right - rightPadding, bottom, colors.Text)
+            return 1
+        }
+
+        itemText := this.GetItemText(hCombo, itemId)
+        width := right - left
+        height := bottom - top
+        memoryDc := DllCall("gdi32\CreateCompatibleDC", "Ptr", hdc, "Ptr")
+        if !memoryDc {
+            this.DrawPopupListRow(hdc, hCombo, itemText, left, top, right,
+                bottom, dpi, isSelected, isDisabled)
+            return 1
+        }
+        bitmap := DllCall("gdi32\CreateCompatibleBitmap", "Ptr", hdc,
+            "Int", width, "Int", height, "Ptr")
+        if !bitmap {
+            DllCall("gdi32\DeleteDC", "Ptr", memoryDc)
+            this.DrawPopupListRow(hdc, hCombo, itemText, left, top, right,
+                bottom, dpi, isSelected, isDisabled)
+            return 1
+        }
+        previousBitmap := DllCall("gdi32\SelectObject", "Ptr", memoryDc,
+            "Ptr", bitmap, "Ptr")
+        try {
+            this.DrawPopupListRow(memoryDc, hCombo, itemText, 0, 0, width,
+                height, dpi, isSelected, isDisabled)
+            DllCall("gdi32\BitBlt", "Ptr", hdc, "Int", left, "Int", top,
+                "Int", width, "Int", height, "Ptr", memoryDc,
+                "Int", 0, "Int", 0, "UInt", 0x00CC0020, "Int")
+        } finally {
+            if previousBitmap
+                DllCall("gdi32\SelectObject", "Ptr", memoryDc,
+                    "Ptr", previousBitmap, "Ptr")
+            DllCall("gdi32\DeleteObject", "Ptr", bitmap)
+            DllCall("gdi32\DeleteDC", "Ptr", memoryDc)
+        }
+        return 1
     }
 
     static HandleListColor(deviceContext, listHwnd, *) {
@@ -2641,7 +3377,7 @@ class DarkComboBoxListThemeRegistry {
         currentHandles := GetComboBoxThemeHandles(comboHwnd)
         if !DllCall("user32\IsWindow", "Ptr", listHwnd, "Int")
                 || currentHandles.List != listHwnd {
-            this.ListHandles.Delete(listHwnd)
+            this.Unregister(listHwnd)
             return
         }
         this.BackgroundColorRef := ColorRefFromHex(
@@ -2658,21 +3394,115 @@ class DarkComboBoxListThemeRegistry {
     }
 }
 
-ApplyDarkComboBoxTheme(hCombo) {
+DarkComboBoxControlSubclassProc(hWnd, message, wParam, lParam,
+        subclassId, referenceData) {
+    try {
+        switch message {
+            case 0x0014: ; 擦除背景消息 WM_ERASEBKGND：交由双缓冲 WM_PAINT 统一绘制
+                return 1
+            case 0x000F: ; 绘制消息 WM_PAINT：使用自绘圆角外观替代原生双层亮框
+                paintStruct := Buffer(A_PtrSize == 8 ? 72 : 64, 0)
+                hdc := DllCall("user32\BeginPaint", "Ptr", hWnd,
+                    "Ptr", paintStruct, "Ptr")
+                try {
+                    if hdc
+                        DarkComboBoxListThemeRegistry.PaintCollapsedComboBox(
+                            hWnd, hdc)
+                } finally {
+                    DllCall("user32\EndPaint", "Ptr", hWnd,
+                        "Ptr", paintStruct, "Int")
+                }
+                return 0
+            case 0x0200: ; 鼠标移动消息 WM_MOUSEMOVE：追踪收起框轻量悬停反馈
+                if DarkComboBoxListThemeRegistry.ComboStates.Has(hWnd) {
+                    state := DarkComboBoxListThemeRegistry.ComboStates[hWnd]
+                    if !state.Hot {
+                        state.Hot := true
+                        trackEvent := Buffer(A_PtrSize == 8 ? 24 : 16, 0)
+                        NumPut("UInt", trackEvent.Size, trackEvent, 0)
+                        NumPut("UInt", 2, trackEvent, 4)
+                        NumPut("Ptr", hWnd, trackEvent, 8)
+                        DllCall("user32\_TrackMouseEvent", "Ptr", trackEvent,
+                            "Int")
+                        DllCall("user32\InvalidateRect", "Ptr", hWnd,
+                            "Ptr", 0, "Int", 0)
+                    }
+                }
+            case 0x02A3: ; 鼠标离开消息 WM_MOUSELEAVE：清除悬停态
+                if DarkComboBoxListThemeRegistry.ComboStates.Has(hWnd) {
+                    state := DarkComboBoxListThemeRegistry.ComboStates[hWnd]
+                    if state.Hot {
+                        state.Hot := false
+                        DllCall("user32\InvalidateRect", "Ptr", hWnd,
+                            "Ptr", 0, "Int", 0)
+                    }
+                }
+            case 0x0082: ; 销毁消息 WM_NCDESTROY：清理下拉框子类状态
+                DarkComboBoxListThemeRegistry.HandleComboDestroyed(hWnd)
+        }
+    } catch {
+        ; 不允许 AHK 异常穿过原生子类回调边界。
+    }
+    result := DllCall("comctl32\DefSubclassProc", "Ptr", hWnd,
+        "UInt", message, "UPtr", wParam, "Ptr", lParam, "Ptr")
+    try {
+        if (message == 0x0007 || message == 0x0008 || message == 0x000A
+                || message == 0x0100 || message == 0x0102
+                || message == 0x014E || message == 0x014F
+                || message == 0x020A)
+            && DllCall("user32\IsWindow", "Ptr", hWnd, "Int") {
+            DllCall("user32\InvalidateRect", "Ptr", hWnd, "Ptr", 0, "Int", 0)
+        }
+    } catch {
+    }
+    return result
+}
+
+DarkComboBoxListSubclassProc(hList, message, wParam, lParam,
+        subclassId, referenceData) {
+    try {
+        switch message {
+            case 0x0046: ; 位置变更前消息 WM_WINDOWPOSCHANGING：对齐整行高度并修正滚动位置
+                DarkComboBoxListThemeRegistry.HandleListWindowPosChanging(
+                    hList, lParam)
+            case 0x0018: ; 显隐消息 WM_SHOWWINDOW：驱动收起框仅在展开期间高亮边框
+                DarkComboBoxListThemeRegistry.HandleListShowWindow(
+                    hList, wParam != 0)
+            case 0x0082: ; 销毁消息 WM_NCDESTROY：清理弹出列表子类状态
+                DarkComboBoxListThemeRegistry.HandleListDestroyed(hList)
+        }
+    } catch {
+        ; 不允许 AHK 异常穿过原生子类回调边界。
+    }
+    return DllCall("comctl32\DefSubclassProc", "Ptr", hList,
+        "UInt", message, "UPtr", wParam, "Ptr", lParam, "Ptr")
+}
+
+ApplyDarkComboBoxTheme(hCombo, redrawNow := true) {
     handles := GetComboBoxThemeHandles(hCombo)
     if !handles.Combo || !DllCall("user32\IsWindow", "Ptr",
             handles.Combo, "Int")
         return false
 
-    ; 设置主题可能重新计算非客户区，之后再次清除边框样式，保证首次显示、
-    ; 字体列表刷新和主题热切换都维持相同的无边框外观。
-    applied := ApplyDarkControlTheme(handles.Combo, UiThemeService.GetComboThemeName())
+    DarkComboBoxListThemeRegistry.RegisterCombo(handles.Combo)
+    ; 设置主题可能重新计算非客户区，之后再次清除边框样式并按当前缩放字体同步行高，
+    ; 保证首次显示、字体列表刷新和主题热切换都维持一致的尺寸与外观。
+    applied := ApplyDarkControlTheme(handles.Combo,
+        UiThemeService.GetComboThemeName(), false)
     RemoveComboBoxBorder(handles.Combo)
+    DarkComboBoxListThemeRegistry.SyncItemHeights(handles.Combo)
     if handles.Item
-        ApplyDarkControlTheme(handles.Item, UiThemeService.GetComboThemeName())
+        ApplyDarkControlTheme(handles.Item,
+            UiThemeService.GetComboThemeName(), false)
     if handles.List {
         DarkComboBoxListThemeRegistry.Register(handles.List, handles.Combo)
-        ApplyDarkControlTheme(handles.List, UiThemeService.GetExplorerThemeName())
+        ApplyDarkControlTheme(handles.List,
+            UiThemeService.GetExplorerThemeName(), redrawNow)
+    }
+    if redrawNow && DllCall("user32\IsWindowVisible", "Ptr",
+            handles.Combo, "Int") {
+        try DllCall("user32\RedrawWindow", "Ptr", handles.Combo, "Ptr", 0,
+            "Ptr", 0, "UInt", 0x485, "Int")
     }
     return applied
 }
@@ -2708,6 +3538,7 @@ RemoveComboBoxBorder(hCombo) {
 
 UnregisterDarkComboBoxTheme(hCombo) {
     handles := GetComboBoxThemeHandles(hCombo)
+    DarkComboBoxListThemeRegistry.UnregisterCombo(handles.Combo)
     DarkComboBoxListThemeRegistry.Unregister(handles.List)
 }
 
@@ -2794,6 +3625,9 @@ ShowSingleLineEditFromStart(inputControl) {
 ; Shell 图标查询的最后回退路径只返回真实图标句柄，句柄所有权随返回值交给调用方。
 
 ClearImageListIconCache(imageList) {
+    if !imageList || !IsSet(App) || !IsObject(App)
+            || !App.HasOwnProp("iconResources")
+        return false
     return App.iconResources.ClearImageListCache(imageList)
 }
 

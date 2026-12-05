@@ -5,7 +5,7 @@
 class SvgRenderLibrary {
     static MaximumInputBytes := 16 * 1024 * 1024
     static MaximumRenderSize := 2048
-    static MaximumCacheEntries := 128
+    static MaximumCacheEntries := 256
     static MaximumCacheBytes := 32 * 1024 * 1024
 
     __New(libraryPath) {
@@ -14,9 +14,12 @@ class SvgRenderLibrary {
         this.Options := 0
         this.Functions := Map()
         this.LoadAttempted := false
+        this.SystemFontsLoaded := false
         this.Rendering := false
         this.RenderCache := Map()
         this.RenderCache.CaseSense := "Off"
+        this.FastPathCache := Map()
+        this.FastPathCache.CaseSense := "Off"
         this.RenderCacheBytes := 0
         this.RenderCacheClock := 0
     }
@@ -70,27 +73,28 @@ class SvgRenderLibrary {
             DllCall("kernel32\FreeLibrary", "Ptr", moduleHandle)
             return false
         }
-        try DllCall(resolvedFunctions["resvg_options_load_system_fonts"],
-            "Ptr", options)
-        catch {
-            try DllCall(resolvedFunctions["resvg_options_destroy"],
-                "Ptr", options)
-            DllCall("kernel32\FreeLibrary", "Ptr", moduleHandle)
-            return false
-        }
 
         this.ModuleHandle := moduleHandle
         this.Options := options
         this.Functions := resolvedFunctions
+        this.SystemFontsLoaded := false
         return true
     }
 
+    EnsureSystemFontsLoaded() {
+        if this.SystemFontsLoaded || !this.Options
+            || !this.Functions.Has("resvg_options_load_system_fonts")
+            return this.SystemFontsLoaded
+        ; 纯矢量图标不含文本节点，仅在 SVG 出现 <text 标签时才按需扫描系统字体库。
+        try {
+            DllCall(this.Functions["resvg_options_load_system_fonts"],
+                "Ptr", this.Options)
+            this.SystemFontsLoaded := true
+        }
+        return this.SystemFontsLoaded
+    }
+
     RenderFile(filePath, dpi, renderSize) {
-        try sourceSize := FileGetSize(filePath)
-        catch
-            return 0
-        if sourceSize <= 0 || sourceSize > SvgRenderLibrary.MaximumInputBytes
-            return 0
         try renderSize := Integer(renderSize)
         catch
             return 0
@@ -100,14 +104,37 @@ class SvgRenderLibrary {
         catch
             dpi := 96.0
         dpi := Max(24.0, Min(960.0, dpi))
+        nowTicks := DllCall("kernel32\GetTickCount64", "UInt64")
+        normalizedFastPath := StrReplace(Trim(String(filePath)), "/", "\")
+        fastKey := normalizedFastPath "|"
+            . Format("{:.3f}", dpi) "|" renderSize
+        if this.FastPathCache.Has(fastKey) {
+            fastEntry := this.FastPathCache[fastKey]
+            if (fastEntry.HasOwnProp("Permanent") && fastEntry.Permanent)
+                || (nowTicks >= fastEntry.VerifiedTicks
+                    && nowTicks - fastEntry.VerifiedTicks < 2000) {
+                cachedFast := this.GetCachedSnapshot(fastEntry.CacheKey)
+                if cachedFast
+                    return cachedFast
+            }
+        }
+        try sourceSize := FileGetSize(filePath)
+        catch
+            return 0
+        if sourceSize <= 0 || sourceSize > SvgRenderLibrary.MaximumInputBytes
+            return 0
         try modifiedTime := FileGetTime(filePath, "M")
         catch
             modifiedTime := ""
         cacheKey := this.BuildRenderCacheKey(filePath, sourceSize,
             modifiedTime, dpi, renderSize)
+        isPermanentAsset := this.IsPackagedAssetPath(normalizedFastPath)
         cachedSnapshot := this.GetCachedSnapshot(cacheKey)
-        if cachedSnapshot
+        if cachedSnapshot {
+            this.FastPathCache[fastKey] := {CacheKey: cacheKey,
+                VerifiedTicks: nowTicks, Permanent: isPermanentAsset}
             return cachedSnapshot
+        }
         if this.Rendering
             return 0
 
@@ -123,6 +150,13 @@ class SvgRenderLibrary {
                 return 0
             if !IsObject(svgData) || svgData.Size <= 0
                 return 0
+            if !this.SystemFontsLoaded {
+                try svgText := StrGet(svgData, svgData.Size, "UTF-8")
+                catch
+                    svgText := ""
+                if InStr(svgText, "<text")
+                    this.EnsureSystemFontsLoaded()
+            }
 
             SplitPath(filePath, , &resourceDirectory)
             resourceDirectoryUtf8 := this.EncodeUtf8(resourceDirectory)
@@ -178,14 +212,17 @@ class SvgRenderLibrary {
                 "Ptr", pixels.Ptr)
 
             visiblePixels := 0
+            pixelPtr := pixels.Ptr
             Loop outputWidth * outputHeight {
                 pixelOffset := (A_Index - 1) * 4
-                red := NumGet(pixels, pixelOffset, "UChar")
-                blue := NumGet(pixels, pixelOffset + 2, "UChar")
-                NumPut("UChar", blue, pixels, pixelOffset)
-                NumPut("UChar", red, pixels, pixelOffset + 2)
-                if NumGet(pixels, pixelOffset + 3, "UChar")
-                    visiblePixels++
+                pixel := NumGet(pixelPtr, pixelOffset, "UInt")
+                if !(pixel & 0xFF000000)
+                    continue
+                visiblePixels++
+                swapped := (pixel & 0xFF00FF00)
+                    | ((pixel & 0x000000FF) << 16)
+                    | ((pixel >> 16) & 0x000000FF)
+                NumPut("UInt", swapped, pixelPtr, pixelOffset)
             }
             if !visiblePixels
                 return 0
@@ -196,6 +233,8 @@ class SvgRenderLibrary {
                 Pixels: pixels
             }
             this.StoreCachedSnapshot(cacheKey, snapshot)
+            this.FastPathCache[fastKey] := {CacheKey: cacheKey,
+                VerifiedTicks: nowTicks, Permanent: isPermanentAsset}
             return snapshot
         } catch {
             return 0
@@ -206,6 +245,31 @@ class SvgRenderLibrary {
             this.Rendering := false
             Critical(previousCritical ? previousCritical : "Off")
         }
+    }
+
+    IsPackagedAssetPath(normalizedPath) {
+        ; 应用随包发布的内置矢量图标在运行期只读不变，首次核验后免去重复磁盘元数据查询。
+        assetsPrefix := StrLower(RTrim(StrReplace(A_ScriptDir, "/", "\"), "\")
+            . "\assets\")
+        candidate := StrLower(normalizedPath)
+        return SubStr(candidate, 1, StrLen(assetsPrefix)) == assetsPrefix
+    }
+
+    PreloadDirectory(directoryPath, dpi := 96, renderSizes := "") {
+        ; 启动阶段批量预栅格化界面所需的内置 SVG，避免用户点击按钮或弹窗时现场解码。
+        if directoryPath == "" || !DirExist(directoryPath)
+            || !this.EnsureLoaded()
+            return 0
+        sizes := Type(renderSizes) == "Array" && renderSizes.Length
+            ? renderSizes : [64, 72]
+        renderedCount := 0
+        Loop Files, RTrim(directoryPath, "\/") "\*.svg", "F" {
+            for renderSize in sizes {
+                if this.RenderFile(A_LoopFileFullPath, dpi, renderSize)
+                    renderedCount++
+            }
+        }
+        return renderedCount
     }
 
     EncodeUtf8(value) {
@@ -281,8 +345,10 @@ class SvgRenderLibrary {
         if this.ModuleHandle
             try DllCall("kernel32\FreeLibrary", "Ptr", this.ModuleHandle)
         this.ModuleHandle := 0
+        this.SystemFontsLoaded := false
         this.Rendering := false
         this.RenderCache.Clear()
+        this.FastPathCache.Clear()
         this.RenderCacheBytes := 0
         this.RenderCacheClock := 0
     }

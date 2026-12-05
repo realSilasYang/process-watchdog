@@ -4,7 +4,8 @@
 
 class ProcessSnapshotIndex {
     __New(processes, capturedAtTicks := 0, supportsCommandLine := true,
-        canonicalizePath := "", creationIdentityResolver := "") {
+        canonicalizePath := "", creationIdentityResolver := "",
+        imagePathResolver := "") {
         this.Processes := []
         for processInfo in processes
             this.Processes.Push(ProcessSnapshotIndex.CopyProcessInfo(processInfo))
@@ -13,6 +14,7 @@ class ProcessSnapshotIndex {
         this.SupportsCommandLine := supportsCommandLine
         this.CanonicalizePath := canonicalizePath
         this.CreationIdentityResolver := creationIdentityResolver
+        this.ImagePathResolver := imagePathResolver
         this.ByPID := Map()
         this.ByImagePath := Map()
         this.ByImagePath.CaseSense := "Off"
@@ -22,6 +24,8 @@ class ProcessSnapshotIndex {
         this.ByCommandTarget.CaseSense := "Off"
         this.ByRelativeCommandName := Map()
         this.ByRelativeCommandName.CaseSense := "Off"
+        this.CanonicalCache := Map()
+        this.CanonicalCache.CaseSense := "Off"
         this.Build()
     }
 
@@ -38,16 +42,34 @@ class ProcessSnapshotIndex {
         SplitPath(targetPath, &targetName)
         inaccessibleCandidates := this.GetInaccessibleNameCandidates(targetName,
             &identityUnavailable)
+        unresolvedCandidates := []
+        for candidate in inaccessibleCandidates {
+            imagePath := this.EnsureProcessExecutablePath(candidate)
+            if imagePath == "" {
+                unresolvedCandidates.Push(candidate)
+                continue
+            }
+            if this.Canonical(imagePath) == key
+                return this.RunningObservation(candidate,
+                    "process-image-native").WithImagePath(imagePath)
+        }
+        inaccessibleCandidates := unresolvedCandidates
         if (inaccessibleCandidates.Length && !identityUnavailable
             && this.IsImagePathFallbackAllowed(fallbackContext)) {
             inferred := this.InferInaccessibleImageCandidate(
                 inaccessibleCandidates, fallbackContext)
             if inferred.HasOwnProp("Observation")
                 return inferred.Observation
-            if inferred.Ambiguous
+            if inferred.HasOwnProp("Ambiguous") && inferred.Ambiguous
                 return ProcessObservation.Unknown(this.CapturedAtTicks,
                     "process-image", "存在多个同名进程，无法唯一确认",
                     ProcessObservationReason.AmbiguousTarget)
+        }
+        if this.IsFamilyFallbackAllowed(fallbackContext) {
+            relatedObservation := this.ObserveRelatedImagePath(key,
+                fallbackContext)
+            if !relatedObservation.IsStopped()
+                return relatedObservation
         }
         if (inaccessibleCandidates.Length || identityUnavailable) {
             return ProcessObservation.Unknown(this.CapturedAtTicks,
@@ -55,6 +77,78 @@ class ProcessSnapshotIndex {
                 ProcessObservationReason.InaccessibleImagePath)
         }
         return observation
+    }
+
+    ObserveRelatedImagePath(canonicalTargetPath, fallbackContext := "") {
+        targetStem := ProcessSnapshotIndex.NormalizeExecutableFamilyStem(
+            canonicalTargetPath)
+        if canonicalTargetPath == "" || targetStem == ""
+            return ProcessObservation.Stopped(this.CapturedAtTicks,
+                "process-image-family")
+        excludedPaths := this.ContextValue(fallbackContext,
+            "ExcludedPaths", "")
+        candidatesByPath := Map()
+        candidatesByPath.CaseSense := "Off"
+        uncertainByPath := Map()
+        uncertainByPath.CaseSense := "Off"
+        for processInfo in this.Processes {
+            if !IsObject(processInfo) || !processInfo.HasOwnProp("pid")
+                || !processInfo.pid
+                continue
+            if this.IsSessionZeroProcess(processInfo)
+                continue
+            processName := processInfo.HasOwnProp("name")
+                ? processInfo.name : ""
+            if processName != ""
+                && ProcessSnapshotIndex.NormalizeExecutableFamilyStem(
+                    processName) != targetStem
+                continue
+            exePath := this.EnsureProcessExecutablePath(processInfo)
+            if exePath == ""
+                continue
+            candidateKey := this.Canonical(exePath)
+            if candidateKey == "" || candidateKey == canonicalTargetPath
+                continue
+            if excludedPaths is Map && excludedPaths.Has(candidateKey)
+                continue
+            if !ProcessSnapshotIndex.IsRelatedApplicationExecutable(
+                canonicalTargetPath, candidateKey)
+                continue
+            liveStatus := this.GetLiveStatus(processInfo)
+            if liveStatus > 0 {
+                if !candidatesByPath.Has(candidateKey)
+                    candidatesByPath[candidateKey] := []
+                candidatesByPath[candidateKey].Push(processInfo)
+            } else if liveStatus < 0 {
+                uncertainByPath[candidateKey] := true
+            }
+        }
+        if candidatesByPath.Count == 1 {
+            for matchedKey, matchedGroup in candidatesByPath {
+                for uncertainKey in uncertainByPath {
+                    if uncertainKey != matchedKey
+                        return ProcessObservation.Unknown(this.CapturedAtTicks,
+                            "process-image-family",
+                            "同应用目录内存在身份待核对的其它候选进程",
+                            ProcessObservationReason.AmbiguousTarget)
+                }
+                selected := this.SelectOldestCandidate(matchedGroup)
+                return this.RunningObservation(selected,
+                    "process-image-family").WithImagePath(selected.exe)
+            }
+        }
+        if candidatesByPath.Count > 1 {
+            return ProcessObservation.Unknown(this.CapturedAtTicks,
+                "process-image-family", "存在多个同系候选进程路径，无法唯一确认",
+                ProcessObservationReason.AmbiguousTarget)
+        }
+        if uncertainByPath.Count {
+            return ProcessObservation.Unknown(this.CapturedAtTicks,
+                "process-image-family", "候选同系进程的创建身份无法核对",
+                ProcessObservationReason.ProcessIdentityUnavailable)
+        }
+        return ProcessObservation.Stopped(this.CapturedAtTicks,
+            "process-image-family")
     }
 
     GetInaccessibleNameCandidates(targetName, &identityUnavailable := false) {
@@ -65,6 +159,8 @@ class ProcessSnapshotIndex {
         for processInfo in this.ByName[StrLower(targetName)] {
             if processInfo.HasOwnProp("exe") && processInfo.exe != ""
                 continue
+            if this.IsSessionZeroProcess(processInfo)
+                continue
             liveStatus := this.GetLiveStatus(processInfo)
             if liveStatus > 0
                 candidates.Push(processInfo)
@@ -74,10 +170,43 @@ class ProcessSnapshotIndex {
         return candidates
     }
 
+    EnsureProcessExecutablePath(processInfo) {
+        if !IsObject(processInfo)
+            return ""
+        if processInfo.HasOwnProp("exe") && processInfo.exe != ""
+            return String(processInfo.exe)
+        if processInfo.HasOwnProp("_exeProbed") && processInfo._exeProbed
+            return ""
+        processInfo._exeProbed := true
+        if !processInfo.HasOwnProp("pid") || !processInfo.pid
+            return ""
+        resolvedPath := this.ResolveImagePath(processInfo.pid)
+        if resolvedPath != "" {
+            processInfo.exe := resolvedPath
+            this.AddEntry(this.ByImagePath, this.Canonical(resolvedPath),
+                processInfo)
+        }
+        return resolvedPath
+    }
+
+    ResolveImagePath(pid) {
+        if !IsObject(this.ImagePathResolver)
+            return ""
+        try return String(this.ImagePathResolver.Call(pid))
+        catch
+            return ""
+    }
+
     IsImagePathFallbackAllowed(fallbackContext) {
         return IsObject(fallbackContext)
             && fallbackContext.HasOwnProp("AllowInaccessibleImageFallback")
             && fallbackContext.AllowInaccessibleImageFallback
+    }
+
+    IsFamilyFallbackAllowed(fallbackContext) {
+        return IsObject(fallbackContext)
+            && fallbackContext.HasOwnProp("AllowFamilyFallback")
+            && fallbackContext.AllowFamilyFallback
     }
 
     InferInaccessibleImageCandidate(candidates, fallbackContext) {
@@ -91,7 +220,7 @@ class ProcessSnapshotIndex {
         matchesPrior := priorPid && candidate.pid == priorPid
             && priorIdentity != "" && identity != ""
             && StrLower(identity) == StrLower(priorIdentity)
-        recentSeconds := Max(1, Integer(this.ContextValue(fallbackContext,
+        recentSeconds := Max(0, Integer(this.ContextValue(fallbackContext,
             "RecentStartSeconds", 0)))
         recentStart := recentSeconds > 0
             && this.WasProcessStartedRecently(candidate, recentSeconds)
@@ -103,7 +232,7 @@ class ProcessSnapshotIndex {
             return {Observation: ProcessObservation.Running(candidate.pid,
                 identity, this.CapturedAtTicks, "process-image-inferred")}
         }
-        return {}
+        return {Ambiguous: false}
     }
 
     WasProcessStartedRecently(processInfo, maximumAgeSeconds) {
@@ -124,7 +253,8 @@ class ProcessSnapshotIndex {
         if !RegExMatch(creation, "^\d{14}$")
             || !RegExMatch(minimumCreationTime, "^\d{14}$")
             return false
-        try return DateDiff(creation, minimumCreationTime, "Seconds") >= 0
+        ; WMI 创建时间按整秒截断小数位，预留 2 秒容差避免边界截断漏判刚重启进程。
+        try return DateDiff(creation, minimumCreationTime, "Seconds") >= -2
         catch
             return false
     }
@@ -258,21 +388,22 @@ class ProcessSnapshotIndex {
         uncertainPaths := Map()
         uncertainPaths.CaseSense := "Off"
         for processInfo in this.Processes {
-            if !processInfo.HasOwnProp("exe") || processInfo.exe == ""
+            if this.IsSessionZeroProcess(processInfo)
                 continue
-            imagePath := this.Canonical(processInfo.exe)
+            exePath := this.EnsureProcessExecutablePath(processInfo)
+            if exePath == ""
+                continue
+            imagePath := this.Canonical(exePath)
             if (imagePath == "" || InStr(imagePath, root "\") != 1)
                 continue
             liveStatus := this.GetLiveStatus(processInfo)
             ; 安装目录中的 Session 0 进程通常是 Windows 服务。它们可能与
             ; 桌面程序共用目录和文件名，但不会由用户快捷方式启动；把这类
             ; 进程拿来推断“短命启动器”的真实驻留目标会造成错误绑定。
-            if liveStatus > 0 && this.IsSessionZeroProcess(processInfo)
-                continue
             if liveStatus > 0
-                runningPaths[imagePath] := processInfo.exe
+                runningPaths[imagePath] := exePath
             else if liveStatus < 0
-                uncertainPaths[imagePath] := processInfo.exe
+                uncertainPaths[imagePath] := exePath
         }
         for canonicalPath, executablePath in runningPaths
             evidence.Running.Push(executablePath)
@@ -316,12 +447,15 @@ class ProcessSnapshotIndex {
         uncertainMatching := []
         preferredUncertain := []
         for processInfo in this.Processes {
-            if !processInfo.HasOwnProp("exe") || processInfo.exe == ""
+            if this.IsSessionZeroProcess(processInfo)
+                continue
+            exePath := this.EnsureProcessExecutablePath(processInfo)
+            if exePath == ""
                 continue
             liveStatus := this.GetLiveStatus(processInfo)
             if liveStatus == 0
                 continue
-            imagePath := this.Canonical(processInfo.exe)
+            imagePath := this.Canonical(exePath)
             if (imagePath == root || InStr(imagePath, root "\") == 1) {
                 processName := processInfo.HasOwnProp("name")
                     ? StrLower(processInfo.name) : ""
@@ -518,7 +652,7 @@ class ProcessSnapshotIndex {
         if !IsObject(this.CreationIdentityResolver)
             return 1
         if expectedIdentity == ""
-            return -1
+            return this.GetWmiInaccessibleLiveStatus(processInfo)
         try currentIdentity := String(
             this.CreationIdentityResolver.Call(processInfo.pid))
         catch
@@ -528,10 +662,48 @@ class ProcessSnapshotIndex {
         return currentIdentity == expectedIdentity ? 1 : 0
     }
 
+    GetWmiInaccessibleLiveStatus(processInfo) {
+        if !this.HasWmiCreationTimestamp(processInfo)
+            return -1
+        try currentIdentity := String(
+            this.CreationIdentityResolver.Call(processInfo.pid))
+        catch
+            return -1
+        ; 采集时无内核创建身份、当前却能读出非空身份，说明原受限进程已结束且 PID 被复用。
+        if currentIdentity != ""
+            return 0
+        return this.MatchesLiveProcessName(processInfo) ? 1 : 0
+    }
+
+    HasWmiCreationTimestamp(processInfo) {
+        if !IsObject(processInfo) || !processInfo.HasOwnProp("creation")
+            return false
+        return RegExMatch(SubStr(String(processInfo.creation), 1, 14),
+            "^\d{14}$") != 0
+    }
+
+    MatchesLiveProcessName(processInfo) {
+        expectedName := IsObject(processInfo) && processInfo.HasOwnProp("name")
+            ? Trim(String(processInfo.name)) : ""
+        if expectedName == ""
+            return true
+        try liveName := ProcessGetName(processInfo.pid)
+        catch
+            return true
+        return liveName == "" || StrLower(liveName) == StrLower(expectedName)
+    }
+
     Canonical(path) {
-        if IsObject(this.CanonicalizePath)
-            return this.CanonicalizePath.Call(path)
-        return ProcessSnapshotIndex.NormalizePath(path)
+        key := String(path)
+        if (key == "")
+            return ""
+        if this.CanonicalCache.Has(key)
+            return this.CanonicalCache[key]
+        resolved := IsObject(this.CanonicalizePath)
+            ? this.CanonicalizePath.Call(key)
+            : ProcessSnapshotIndex.NormalizePath(key)
+        this.CanonicalCache[key] := resolved
+        return resolved
     }
 
     AddEntry(indexMap, key, processInfo) {
@@ -587,6 +759,204 @@ class ProcessSnapshotIndex {
         return StrLower(StrLen(path) > 3 ? RTrim(path, "\") : path)
     }
 
+    static IsAuxiliaryExecutableName(fileName) {
+        SplitPath(String(fileName), &leafName, , , &baseName)
+        if leafName == ""
+            return false
+        if RegExMatch(leafName,
+            "i)(?:^|[._ -])(?:update|updater|upgrade|patch|setup|install|installer|unins\d*|uninstall|repair|helper|service|connector|crash|crashpad|crashreport|report|reporter|telemetry|uiaccess)(?:[._ -]|$)")
+            return true
+        if RegExMatch(leafName,
+            "i)(?:^|[._ -])(?:temp|tmp)(?:[._ -]|\d|$)")
+            return true
+        return RegExMatch(baseName,
+            "i)^(?:update|updater|upgrade|setup|install|installer|unins\d*|uninstall|crashpad|crashreport|uiaccess)") != 0
+            || RegExMatch(baseName,
+                "i)(?:updater|upgrade|patch|setup|installer|unins\d*|uninstall|repair|helper|connector|crashpad|crashreport|telemetry|uiaccess)$") != 0
+    }
+
+    static NormalizeExecutableFamilyStem(fileName) {
+        SplitPath(String(fileName), &leafName, , &extension, &baseName)
+        if !RegExMatch(extension, "i)^(?:exe|com)$")
+            return ""
+        if this.IsAuxiliaryExecutableName(leafName)
+            return ""
+        stem := StrLower(Trim(baseName))
+        Loop 4 {
+            nextStem := ""
+            if RegExMatch(stem,
+                "i)^(.+?)[._ -]+(?:x86_64|amd64|arm64|win64|win32|x64|x86|arm|64bit|32bit|64|32|portable|v?\d+(?:\.\d+)+[a-z0-9._-]*)$",
+                &sepMatch)
+                && StrLen(RegExReplace(sepMatch[1], "[^\p{L}\p{N}]+")) >= 2 {
+                nextStem := sepMatch[1]
+            } else if RegExMatch(stem,
+                "i)^(.+?)(?:x86_64|amd64|arm64|win64|win32|x64|x86|64bit|32bit|portable)$",
+                &archMatch)
+                && StrLen(RegExReplace(archMatch[1], "[^\p{L}\p{N}]+")) >= 2 {
+                nextStem := archMatch[1]
+            } else if RegExMatch(stem, "i)^([\p{L}]{3,})(?:64|32)$",
+                &bitMatch) {
+                nextStem := bitMatch[1]
+            }
+            if nextStem == "" || nextStem == stem
+                break
+            stem := nextStem
+        }
+        normalized := RegExReplace(stem, "[^\p{L}\p{N}]+")
+        if StrLen(normalized) < 2
+            return ""
+        if RegExMatch(normalized,
+            "i)^(?:x8664|amd64|arm64|win64|win32|x64|x86|arm|64bit|32bit|app|bin|main|run)$")
+            return ""
+        return normalized
+    }
+
+    static IsDedicatedApplicationRoot(canonicalDir) {
+        dir := StrLower(StrReplace(Trim(String(canonicalDir), " `t`r`n`""),
+            "/", "\"))
+        if StrLen(dir) > 3
+            dir := RTrim(dir, "\")
+        if dir == "" || RegExMatch(dir, "i)^[a-z]:\\?$")
+            || RegExMatch(dir, "^\\\\[^\\]+(?:\\[^\\]+)?$")
+            return false
+        if RegExMatch(dir,
+            "i)^[a-z]:\\(?:windows|windows\\system32|windows\\syswow64|windows\\winsxs|windows\\temp|program files|program files \(x86\)|programdata|users|temp|tmp)$")
+            return false
+        if RegExMatch(dir,
+            "i)^[a-z]:\\users\\[^\\]+(?:\\(?:desktop|downloads|documents|favorites|links|music|pictures|videos|onedrive|appdata|appdata\\local|appdata\\locallow|appdata\\roaming|appdata\\local\\programs|appdata\\local\\temp|appdata\\local\\microsoft|appdata\\roaming\\microsoft))?$")
+            return false
+        if RegExMatch(dir,
+            "i)^[a-z]:\\users\\[^\\]+\\onedrive\\(?:desktop|downloads|documents)$")
+            return false
+        if RegExMatch(dir, "i)\\(?:temp|tmp)$")
+            return false
+        return true
+    }
+
+    static GetApplicationSearchRoot(canonicalDir) {
+        dir := StrLower(StrReplace(Trim(String(canonicalDir), " `t`r`n`""),
+            "/", "\"))
+        if StrLen(dir) > 3
+            dir := RTrim(dir, "\")
+        if dir == ""
+            return ""
+        Loop 3 {
+            SplitPath(dir, &leafName, &parentDir)
+            if parentDir == "" || !this.IsDedicatedApplicationRoot(parentDir)
+                break
+            if RegExMatch(leafName,
+                "i)^(?:bin|app|apps|current|versions?|x64|x86|win64|win32|amd64|arm64|runtime|client)$")
+                || RegExMatch(leafName,
+                    "i)^(?:app[-_.]?|ver[-_.]?|v)?\d+(?:\.\d+)+[a-z0-9._-]*$") {
+                dir := StrLen(parentDir) > 3 ? RTrim(parentDir, "\") : parentDir
+                continue
+            }
+            break
+        }
+        return dir
+    }
+
+    static StripDirectoryVersionSuffix(folderName) {
+        folderName := Trim(String(folderName))
+        if folderName == ""
+            return ""
+        if RegExMatch(folderName,
+            "i)^(.+?)[._ -]*v?\d+(?:\.\d+)+[a-z0-9._-]*$", &match) {
+            stem := RegExReplace(StrLower(match[1]), "[^\p{L}\p{N}]+")
+            return StrLen(stem) >= 2 ? stem : ""
+        }
+        return ""
+    }
+
+    static AreVersionedSiblingRoots(firstRoot, secondRoot) {
+        if firstRoot == "" || secondRoot == "" || firstRoot == secondRoot
+            return false
+        SplitPath(firstRoot, &firstLeaf, &firstParent)
+        SplitPath(secondRoot, &secondLeaf, &secondParent)
+        if firstParent == "" || firstParent != secondParent
+            return false
+        firstVersionStem := this.StripDirectoryVersionSuffix(firstLeaf)
+        secondVersionStem := this.StripDirectoryVersionSuffix(secondLeaf)
+        if firstVersionStem != "" && secondVersionStem != ""
+            return firstVersionStem == secondVersionStem
+        if firstVersionStem != "" {
+            secondPlain := RegExReplace(StrLower(secondLeaf),
+                "[^\p{L}\p{N}]+")
+            return secondPlain == firstVersionStem
+        }
+        if secondVersionStem != "" {
+            firstPlain := RegExReplace(StrLower(firstLeaf),
+                "[^\p{L}\p{N}]+")
+            return firstPlain == secondVersionStem
+        }
+        return false
+    }
+
+    static IsPathWithinRelativeDepth(canonicalPath, canonicalRoot,
+        maximumDepth := 3) {
+        prefix := RTrim(canonicalRoot, "\") "\"
+        if InStr(canonicalPath, prefix) != 1
+            return false
+        relativePath := SubStr(canonicalPath, StrLen(prefix) + 1)
+        StrReplace(relativePath, "\", "\", , &separatorCount)
+        return separatorCount <= maximumDepth
+    }
+
+    static HasTransientRelativeSegment(targetKey, candidateKey) {
+        SplitPath(targetKey, , &targetDir)
+        SplitPath(candidateKey, , &candidateDir)
+        targetParts := StrSplit(targetDir, "\")
+        candidateParts := StrSplit(candidateDir, "\")
+        commonCount := 0
+        maxCommon := Min(targetParts.Length, candidateParts.Length)
+        while (commonCount < maxCommon
+            && targetParts[commonCount + 1] == candidateParts[commonCount + 1]) {
+            commonCount++
+        }
+        index := commonCount + 1
+        while index <= candidateParts.Length {
+            segment := candidateParts[index]
+            if RegExMatch(segment,
+                "i)^(?:temp|tmp|cache|backup|bak|old|trash|\$recycle\.bin|recycle|crash|logs?)$")
+                return true
+            index++
+        }
+        return false
+    }
+
+    static IsRelatedApplicationExecutable(canonicalTargetPath,
+        canonicalCandidatePath) {
+        targetKey := this.NormalizePath(canonicalTargetPath)
+        candidateKey := this.NormalizePath(canonicalCandidatePath)
+        if targetKey == "" || candidateKey == ""
+            return false
+        if targetKey == candidateKey
+            return true
+        if this.HasTransientRelativeSegment(targetKey, candidateKey)
+            return false
+        targetStem := this.NormalizeExecutableFamilyStem(targetKey)
+        candidateStem := this.NormalizeExecutableFamilyStem(candidateKey)
+        if targetStem == "" || targetStem != candidateStem
+            return false
+        SplitPath(targetKey, , &targetDir)
+        SplitPath(candidateKey, , &candidateDir)
+        targetSearchRoot := this.GetApplicationSearchRoot(targetDir)
+        candidateSearchRoot := this.GetApplicationSearchRoot(candidateDir)
+        if this.IsDedicatedApplicationRoot(targetSearchRoot) {
+            if candidateSearchRoot == targetSearchRoot
+                || this.IsPathWithinRelativeDepth(candidateKey,
+                    targetSearchRoot, 3)
+                return true
+        }
+        if this.IsDedicatedApplicationRoot(candidateSearchRoot)
+            && this.IsPathWithinRelativeDepth(targetKey,
+                candidateSearchRoot, 3) {
+            return true
+        }
+        return this.AreVersionedSiblingRoots(targetSearchRoot,
+            candidateSearchRoot)
+    }
+
     static ExtractCommandTargets(commandLine) {
         result := {Absolute: [], Relative: []}
         arguments := this.ParseCommandLine(commandLine)
@@ -599,7 +969,7 @@ class ProcessSnapshotIndex {
         if !InStr(launcherName, ".")
             launcherName .= ".exe"
         isPowerShellLauncher := RegExMatch(launcherName,
-            "i)^(?:powershell(?:_ise)?|pwsh)\.exe$") != 0
+            "i)^(?:powershell(?:_ise)?|pwsh(?:-preview)?)\.exe$") != 0
 
         if isPowerShellLauncher {
             for index, argument in arguments {

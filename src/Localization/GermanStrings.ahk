@@ -229,8 +229,8 @@ class GermanStrings {
             "⏳ 验证运行状态...",
                 "⏳ Ausführungsstatus wird geprüft...")
         catalog.Set(
-            "⏸️ 已暂停",
-                "⏸️ Pausiert")
+            "⏸️ 已暂停守护",
+                "⏸️ Überwachung pausiert")
         catalog.Set(
             "⏸️ 暂停",
                 "⏸️ Pausieren")
@@ -1638,6 +1638,11 @@ class GermanStrings {
             "Wiederherstellung ab Stopp-Nummer abfragen:")
         catalog.Set("每次恢复前询问的起始停止次数必须为 1-9999。",
             "Die Anzahl der Stopps bis zur Wiederherstellungsabfrage muss zwischen 1 und 9999 liegen.")
+        catalog.Set("七、日志与托盘", "7. Protokolle und Infobereich")
+        catalog.Set("后台调度任务异常：{1}", "Fehler bei einer geplanten Hintergrundaufgabe: {1}")
+        catalog.Set("进程升级识别", "Prozess-Upgrade-Erkennung")
+        catalog.Set("已识别同程序升级后的运行路径：{1} -> {2}",
+            "Aktualisierter Ausführungspfad desselben Programms erkannt: {1} -> {2}")
         return catalog
     }
 }

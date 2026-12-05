@@ -9,7 +9,7 @@ class ShortcutTargetResolver {
     static GenericLauncherPattern :=
         "i)^(explorer|cmd|powershell|pwsh|wscript|cscript|rundll32|regsvr32|msiexec|pythonw?|node|javaw?|dotnet|autohotkey.*)\.exe$"
     static AuxiliaryExecutablePattern :=
-        "i)(^|[._ -])(update|updater|upgrade|patch|setup|install|unins|uninstall|repair|helper|service|connector|crash|report|telemetry)([._ -]|$)"
+        "i)(^|[._ -])(update|updater|upgrade|patch|setup|install|unins\d*|uninstall|repair|helper|service|connector|crash|crashpad|report|telemetry|uiaccess)([._ -]|$)"
 
     __New(processSnapshots, callbacks) {
         this.ProcessSnapshots := processSnapshots
@@ -94,14 +94,17 @@ class ShortcutTargetResolver {
     }
 
     IsAuxiliaryExecutableName(fileName) {
-        if RegExMatch(fileName,
+        SplitPath(fileName, &leafName, , , &baseName)
+        targetName := leafName != "" ? leafName : fileName
+        if RegExMatch(targetName,
             ShortcutTargetResolver.AuxiliaryExecutablePattern)
             return true
-        SplitPath(fileName, , , , &baseName)
+        if RegExMatch(targetName, "i)(?:^|[._ -])(?:temp|tmp)(?:[._ -]|\d|$)")
+            return true
         return RegExMatch(baseName,
-            "i)^(?:update|updater|upgrade|patch|setup|install|installer|unins|uninstall|repair|helper|connector|crashreport|telemetry)")
+            "i)^(?:update|updater|upgrade|patch|setup|install|installer|unins\d*|uninstall|repair|helper|connector|crashpad|crashreport|telemetry|uiaccess)")
             || RegExMatch(baseName,
-                "i)(?:update|updater|upgrade|patch|setup|installer|unins|uninstall|repair|helper|connector|crashreport|telemetry)$")
+                "i)(?:update|updater|upgrade|patch|setup|installer|unins\d*|uninstall|repair|helper|connector|crashpad|crashreport|telemetry|uiaccess)$")
     }
 
     IsInstallerCacheProxy(path) {
@@ -127,6 +130,64 @@ class ShortcutTargetResolver {
                 return candidatePath
         }
         return ""
+    }
+
+    ExtractProcessStartTarget(descriptor) {
+        if !IsObject(descriptor) || !descriptor.Readable
+            || descriptor.Arguments == ""
+            return ""
+        if !RegExMatch(descriptor.Arguments,
+            'i)(?:^|\s)--processStart(?:=|\s+)(?:"([^"\r\n]+\.(?:exe|com))"|([^\s"\r\n]+\.(?:exe|com)))(?=\s|$)',
+            &match) {
+            return ""
+        }
+        processName := Trim(match[1] != "" ? match[1] : match[2])
+        if processName == "" || InStr(processName, "\")
+            || InStr(processName, "/")
+            || this.IsAuxiliaryExecutableName(processName) {
+            return ""
+        }
+        if descriptor.WorkingDirectory != "" {
+            directCandidate := RTrim(descriptor.WorkingDirectory, "\") "\"
+                . processName
+            if this.IsUsableTarget(directCandidate)
+                return directCandidate
+        }
+        SplitPath(descriptor.TargetPath, , &launcherDirectory)
+        searchRoot := launcherDirectory != "" ? launcherDirectory
+            : descriptor.WorkingDirectory
+        if searchRoot == "" || !DirExist(searchRoot)
+            return ""
+        launcherCanonical := descriptor.TargetPath != ""
+            ? this.Callbacks.CanonicalPath.Call(descriptor.TargetPath) : ""
+        rootCandidate := RTrim(searchRoot, "\") "\" processName
+        if this.IsUsableTarget(rootCandidate)
+            && this.Callbacks.CanonicalPath.Call(rootCandidate)
+                != launcherCanonical {
+            return rootCandidate
+        }
+        bestCandidate := ""
+        bestModified := ""
+        try {
+            Loop Files, RTrim(searchRoot, "\") "\*", "D" {
+                if !RegExMatch(A_LoopFileName,
+                    "i)^(?:app[-_.]?|ver[-_.]?|v)?\d+(?:\.\d+)+[a-z0-9._-]*$")
+                    && StrLower(A_LoopFileName) != "current"
+                    continue
+                subCandidate := A_LoopFileFullPath "\" processName
+                if !this.IsUsableTarget(subCandidate)
+                    continue
+                if this.IsObservedProcessPath(subCandidate)
+                    return subCandidate
+                modifiedTime := ""
+                try modifiedTime := FileGetTime(subCandidate, "M")
+                if bestCandidate == "" || modifiedTime >= bestModified {
+                    bestCandidate := subCandidate
+                    bestModified := modifiedTime
+                }
+            }
+        }
+        return bestCandidate
     }
 
     IsPotentialProcessTarget(path) {
@@ -244,13 +305,19 @@ class ShortcutTargetResolver {
 
     IsObservedProcessPath(path) {
         try {
-            if !this.ProcessSnapshots.HasFreshSnapshot(30000)
-                return false
             wanted := this.Callbacks.CanonicalPath.Call(path)
-            for processInfo in this.ProcessSnapshots.LatestSnapshot {
-                if (processInfo.exe != ""
-                    && this.Callbacks.CanonicalPath.Call(processInfo.exe)
-                        == wanted)
+            if wanted == ""
+                return false
+            if this.ProcessSnapshots.HasFreshSnapshot(30000) {
+                for processInfo in this.ProcessSnapshots.LatestSnapshot {
+                    if (processInfo.HasOwnProp("exe") && processInfo.exe != ""
+                        && this.Callbacks.CanonicalPath.Call(processInfo.exe)
+                            == wanted)
+                        return true
+                }
+                snapshotIndex := this.ProcessSnapshots.GetIndex(30000)
+                if snapshotIndex is ProcessSnapshotIndex
+                    && snapshotIndex.ObserveImagePath(path).IsRunning()
                     return true
             }
         }
@@ -373,7 +440,7 @@ class ShortcutTargetResolver {
             && InStr(candidate, root "\") == 1
     }
 
-    IsEligibleResidentPath(candidatePath, launcherCanonical,
+    IsEligibleResidentPath(candidatePath, launcherPath, launcherCanonical,
         installRoot) {
         candidateCanonical := this.Callbacks.CanonicalPath.Call(candidatePath)
         if (candidateCanonical == ""
@@ -381,9 +448,32 @@ class ShortcutTargetResolver {
             || !this.IsPathInsideRoot(candidatePath, installRoot)) {
             return false
         }
-        SplitPath(candidatePath, &candidateName, , &candidateExtension)
-        return RegExMatch(candidateExtension, "i)^(?:exe|com)$")
-            && !this.IsAuxiliaryExecutableName(candidateName)
+        SplitPath(candidatePath, &candidateName, , &candidateExtension,
+            &candidateBase)
+        if !RegExMatch(candidateExtension, "i)^(?:exe|com)$")
+            || this.IsAuxiliaryExecutableName(candidateName)
+            return false
+        SplitPath(launcherPath, &launcherName, , , &launcherBase)
+        if this.IsAuxiliaryExecutableName(launcherName)
+            || this.IsPortableLauncher(launcherPath)
+            || RegExMatch(launcherBase,
+                "i)(?:^|[._ -])(?:launcher|loader|bootstrap|boot|starter|start)$") {
+            return true
+        }
+        launcherStem := ProcessSnapshotIndex.NormalizeExecutableFamilyStem(
+            launcherName)
+        candidateStem := ProcessSnapshotIndex.NormalizeExecutableFamilyStem(
+            candidateName)
+        if launcherStem != "" && candidateStem == launcherStem
+            return true
+        SplitPath(candidateCanonical, , &candidateDir)
+        rootCanonical := RTrim(this.Callbacks.CanonicalPath.Call(installRoot),
+            "\")
+        escapedLauncherBase := RegExReplace(StrLower(launcherBase),
+            "([.\\+*?\[\^\]$(){}=!<>|:-])", "\$1")
+        return candidateDir != rootCanonical && escapedLauncherBase != ""
+            && RegExMatch(StrLower(candidateBase),
+                "^" escapedLauncherBase "[._-]") != 0
     }
 
     FindObservedResidentCandidate(launcherPath) {
@@ -415,7 +505,7 @@ class ShortcutTargetResolver {
             ; 启动器本身仍在运行时，快捷方式的直接身份仍然有效。
             if candidateCanonical == launcherCanonical
                 return ""
-            if this.IsEligibleResidentPath(candidatePath,
+            if this.IsEligibleResidentPath(candidatePath, launcherPath,
                 launcherCanonical, installRoot) {
                 ; 快照路径本身是强进程证据，但只有磁盘目标仍可读取时才能
                 ; 持久化为下一次启动和探活使用的身份。
@@ -430,7 +520,7 @@ class ShortcutTargetResolver {
             if candidateCanonical == launcherCanonical
                 return ""
             ; 另一个非辅助候选的创建身份无法复核时，唯一性并未成立。
-            if this.IsEligibleResidentPath(candidatePath,
+            if this.IsEligibleResidentPath(candidatePath, launcherPath,
                 launcherCanonical, installRoot) {
                 return ""
             }
@@ -459,6 +549,11 @@ class ShortcutTargetResolver {
             resolutionSource := "快捷方式参数"
             return argumentTarget
         }
+        processStartTarget := this.ExtractProcessStartTarget(descriptor)
+        if (processStartTarget != "") {
+            resolutionSource := "快捷方式参数"
+            return processStartTarget
+        }
         if (descriptor.TargetPath != ""
             && this.IsUsableTarget(descriptor.TargetPath)
             && !this.IsInstallerCacheProxy(descriptor.TargetPath)
@@ -477,6 +572,15 @@ class ShortcutTargetResolver {
             if observedResident != "" {
                 resolutionSource := "安装目录特征"
                 return observedResident
+            }
+            if this.IsAuxiliaryExecutableName(descriptor.TargetPath)
+                && descriptor.WorkingDirectory != "" {
+                workingDirCandidate := this.FindExecutableCandidate(path,
+                    descriptor.WorkingDirectory)
+                if workingDirCandidate != "" {
+                    resolutionSource := "安装目录特征"
+                    return workingDirCandidate
+                }
             }
             resolutionSource := "快捷方式目标"
             return descriptor.TargetPath

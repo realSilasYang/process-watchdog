@@ -171,10 +171,12 @@ class FileScanService {
             this.TempDirectory, this.ScriptWindow, startedTicks,
             currentWorkerSequence)
         workerPrefix := this.Compiled
-            ? '"' this.ScriptPath '"'
-            : '"' this.InterpreterPath '" "' this.ScriptPath '"'
-        command := Format('{} --file-scan-worker "{}" "{}" {} {} {}',
-            workerPrefix, outputPath, rootPath, recursive ? 1 : 0,
+            ? FileScanService.QuoteArgument(this.ScriptPath)
+            : FileScanService.QuoteArgument(this.InterpreterPath) " "
+                . FileScanService.QuoteArgument(this.ScriptPath)
+        command := Format("{} --file-scan-worker {} {} {} {} {}",
+            workerPrefix, FileScanService.QuoteArgument(outputPath),
+            FileScanService.QuoteArgument(rootPath), recursive ? 1 : 0,
             maximumResults, timeoutSeconds)
         return this.StartPreparedWorker(command, outputPath, startedTicks,
             timeoutSeconds, "Import")
@@ -199,14 +201,25 @@ class FileScanService {
             this.TempDirectory, this.ScriptWindow, startedTicks,
             currentWorkerSequence)
         workerPrefix := this.Compiled
-            ? '"' this.ScriptPath '"'
-            : '"' this.InterpreterPath '" "' this.ScriptPath '"'
+            ? FileScanService.QuoteArgument(this.ScriptPath)
+            : FileScanService.QuoteArgument(this.InterpreterPath) " "
+                . FileScanService.QuoteArgument(this.ScriptPath)
         command := Format(
-            '{} --content-match-worker "{}" "{}" "{}" {} {} {} {}',
-            workerPrefix, outputPath, rootPath, previousPath, expectedSize,
+            "{} --content-match-worker {} {} {} {} {} {} {}",
+            workerPrefix, FileScanService.QuoteArgument(outputPath),
+            FileScanService.QuoteArgument(rootPath),
+            FileScanService.QuoteArgument(previousPath), expectedSize,
             expectedHash, useEverything ? 1 : 0, timeoutSeconds)
         return this.StartPreparedWorker(command, outputPath, startedTicks,
             timeoutSeconds, "ContentMatch")
+    }
+
+    static QuoteArgument(value) {
+        ; 按 CommandLineToArgvW 规则转义反斜杠与双引号，保证 C:\ 等盘符根路径被完整传递。
+        text := String(value)
+        escaped := RegExReplace(text, '(\\+)"', '$1$1"')
+        escaped := RegExReplace(escaped, '(\\+)$', '$1$1')
+        return '"' escaped '"'
     }
 
     StartPreparedWorker(command, outputPath, startedTicks, timeoutSeconds,

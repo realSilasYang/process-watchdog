@@ -43,6 +43,10 @@ ResolveWorkerTestIdentity(identityState, pid) {
     return identityState.Has(pid) ? identityState[pid] : ""
 }
 
+ResolveSnapshotImagePath(pathState, pid) {
+    return pathState.Has(pid) ? pathState[pid] : ""
+}
+
 ProvideWorkerTestSnapshot(snapshot, &snapshotReady) {
     snapshotReady := true
     return snapshot
@@ -118,6 +122,50 @@ RunProcessSnapshotServiceTests() {
     AssertSnapshotService(service.LatestSnapshotRequestTicks == 10000
         && service.LatestIndex.RequestTicks == 10000,
         "直接发布的快照没有保留默认请求代际")
+
+    ; WMI 镜像路径为空时，原生路径查询仍可准确识别目标；查询到其它路径时
+    ; 应明确排除同名进程，只有原生路径也不可用时才要求受限上下文兜底。
+    imageTargetPath := "C:\Apps\Dock_64.exe"
+    imageIdentityState := Map(currentPid, "DOCK-INSTANCE")
+    imagePathState := Map(currentPid, imageTargetPath)
+    imageSnapshot := [{pid: currentPid, name: "Dock_64.exe", exe: "",
+        identity: "DOCK-INSTANCE",
+        creation: "20261107135458.000000+480"}]
+    imageIndex := ProcessSnapshotIndex(imageSnapshot, 100, true,
+        (path) => StrLower(path),
+        ResolveWorkerTestIdentity.Bind(imageIdentityState),
+        ResolveSnapshotImagePath.Bind(imagePathState))
+    nativePathObservation := imageIndex.ObserveImagePath(imageTargetPath)
+    AssertSnapshotService(nativePathObservation.IsRunning()
+        && nativePathObservation.Source == "process-image-native",
+        "WMI 镜像路径为空时没有使用原生进程路径确认目标")
+
+    imagePathState[currentPid] := "C:\Other\Dock_64.exe"
+    mismatchedPathIndex := ProcessSnapshotIndex(imageSnapshot, 100, true,
+        (path) => StrLower(path),
+        ResolveWorkerTestIdentity.Bind(imageIdentityState),
+        ResolveSnapshotImagePath.Bind(imagePathState))
+    mismatchedPathObservation := mismatchedPathIndex.ObserveImagePath(
+        imageTargetPath, {AllowInaccessibleImageFallback: true,
+            MinimumCreationTime: "20261107135000"})
+    AssertSnapshotService(mismatchedPathObservation.IsStopped(),
+        "原生路径已确认不匹配时仍把同名进程当作 Unknown")
+
+    imagePathState[currentPid] := ""
+    inaccessiblePathIndex := ProcessSnapshotIndex(imageSnapshot, 100, true,
+        (path) => StrLower(path),
+        ResolveWorkerTestIdentity.Bind(imageIdentityState),
+        ResolveSnapshotImagePath.Bind(imagePathState))
+    AssertSnapshotService(inaccessiblePathIndex.ObserveImagePath(
+        imageTargetPath).IsUnknown(),
+        "没有佐证上下文时仅凭同名进程错误确认目标运行")
+    inferredPathObservation := inaccessiblePathIndex.ObserveImagePath(
+        imageTargetPath, {AllowInaccessibleImageFallback: true,
+            MinimumCreationTime: "20261107135000"})
+    AssertSnapshotService(inferredPathObservation.IsRunning()
+        && inferredPathObservation.Source == "process-image-inferred",
+        "进程创建时间晚于停止基线时未能安全识别恢复目标")
+
     AssertSnapshotService(service.HasFreshSnapshot(5000),
         "刚发布的快照没有被判定为新鲜")
     AssertSnapshotService(service.GetIndex(5000) is ProcessSnapshotIndex,
@@ -393,6 +441,154 @@ RunProcessSnapshotServiceTests() {
         && service.LatestSnapshotTicks == 0
         && service.LatestNativeSnapshotTicks == 0,
         "停止快照服务后仍接纳迟到的快照写入")
+
+    pwshPreviewTargets := ProcessSnapshotIndex.ExtractCommandTargets(
+        'pwsh-preview -NoProfile -File "C:\Scripts\preview-job.ps1"')
+    AssertSnapshotService(pwshPreviewTargets.Absolute.Length == 1
+        && pwshPreviewTargets.Absolute[1] == "C:\Scripts\preview-job.ps1",
+        "命令行提取器未能识别 pwsh-preview 启动脚本目标")
+
+    currentTestPid := DllCall("kernel32\GetCurrentProcessId", "UInt")
+    zeroRecentCreation := FormatTime(, "yyyyMMddHHmmss") ".000000+480"
+    zeroRecentIndex := ProcessSnapshotIndex([{
+        pid: currentTestPid, name: "InaccessibleZeroWindow.exe", exe: "",
+        identity: "ZERO-WINDOW-ID", creation: zeroRecentCreation
+    }], 100, true, "", (pid) => pid == currentTestPid ? "ZERO-WINDOW-ID" : "",
+        (pid) => "")
+    zeroRecentObs := zeroRecentIndex.ObserveImagePath(
+        "C:\Apps\InaccessibleZeroWindow.exe",
+        {AllowInaccessibleImageFallback: true, RecentStartSeconds: 0})
+    AssertSnapshotService(zeroRecentObs.IsUnknown(),
+        "显式关闭近期启动窗口时仍把同名不可访问进程推断为运行中")
+
+    ; 提权安装器或服务拉起的目标进程在句柄受限时只有 WMI 创建时间而无内核身份，
+    ; 必须排除 Session 0 同名服务并在停止基线后准确恢复，且 PID 复用后立即失效。
+    currentProcessName := ProcessGetName(currentTestPid)
+    elevatedTargetPath := "C:\Apps\Suite\" currentProcessName
+    elevatedIdentityState := Map(currentTestPid, "")
+    elevatedSnapshot := [
+        {pid: currentTestPid, name: currentProcessName, exe: "", identity: "",
+            creation: "20261107135458.900000+480", sessionId: 1},
+        {pid: currentTestPid, name: currentProcessName, exe: "", identity: "",
+            creation: "20261107080000.000000+480", sessionId: 0}
+    ]
+    elevatedIndex := ProcessSnapshotIndex(elevatedSnapshot, 100, true,
+        (path) => ProcessSnapshotIndex.NormalizePath(path),
+        ResolveWorkerTestIdentity.Bind(elevatedIdentityState),
+        (pid) => "")
+    AssertSnapshotService(elevatedIndex.ObserveImagePath(elevatedTargetPath,
+        {AllowInaccessibleImageFallback: true}).IsUnknown(),
+        "缺少停止基线时不应无条件推断句柄受限进程为运行中")
+    elevatedRestartObs := elevatedIndex.ObserveImagePath(
+        elevatedTargetPath, {
+            AllowInaccessibleImageFallback: true,
+            MinimumCreationTime: "20261107135459"
+        })
+    AssertSnapshotService(elevatedRestartObs.IsRunning()
+        && elevatedRestartObs.Source == "process-image-inferred"
+        && elevatedRestartObs.CreationIdentity == "20261107135458.900000+480",
+        "句柄受限且仅含 WMI 创建时间的重启进程未能排除服务干扰并识别为运行中")
+    recycledNameIndex := ProcessSnapshotIndex([
+        {pid: currentTestPid, name: "ExitedRestrictedTarget.exe", exe: "",
+            identity: "", creation: "20261107135458.900000+480", sessionId: 1}
+    ], 100, true, (path) => ProcessSnapshotIndex.NormalizePath(path),
+        ResolveWorkerTestIdentity.Bind(elevatedIdentityState),
+        (pid) => "")
+    AssertSnapshotService(recycledNameIndex.ObserveImagePath(
+        "C:\Apps\Suite\ExitedRestrictedTarget.exe", {
+            AllowInaccessibleImageFallback: true,
+            MinimumCreationTime: "20261107135459"
+        }).IsStopped(),
+        "受限进程退出且 PID 复用为异名进程后仍被误判为运行中")
+    elevatedIdentityState[currentTestPid] := "RECYCLED-NEW-ID"
+    AssertSnapshotService(elevatedIndex.ObserveImagePath(
+        elevatedTargetPath, {
+            AllowInaccessibleImageFallback: true,
+            MinimumCreationTime: "20261107135459"
+        }).IsStopped(),
+        "受限进程退出且 PID 复用为可读身份进程后仍被误判为运行中")
+
+    ; UIAccess 进程在 WMI 中镜像路径为空时，目录证据收集应自动调用原生路径补全。
+    uiAccessPathMap := Map(currentTestPid, "C:\Apps\Suite\Dock_64.exe")
+    uiAccessIdentityMap := Map(currentTestPid, "UIACCESS-ID")
+    uiAccessIndex := ProcessSnapshotIndex([{
+        pid: currentTestPid, name: "Dock_64.exe", exe: "",
+        identity: "UIACCESS-ID", sessionId: 1
+    }], 100, true, (path) => ProcessSnapshotIndex.NormalizePath(path),
+        ResolveWorkerTestIdentity.Bind(uiAccessIdentityMap),
+        ResolveSnapshotImagePath.Bind(uiAccessPathMap))
+    rootEvidence := uiAccessIndex.CollectExecutablePathsInRoot("C:\Apps\Suite")
+    AssertSnapshotService(rootEvidence.Running.Length == 1
+        && rootEvidence.Running[1] == "C:\Apps\Suite\Dock_64.exe"
+        && uiAccessIndex.ObserveExecutableInRoot("C:\Apps\Suite",
+            "Dock_64.exe").IsRunning(),
+        "UIAccess 进程在 WMI 镜像路径为空时未能补全安装目录运行证据")
+
+    ; 同系架构切换与版本化子目录升级必须准确识别，同时严格拒绝安装包与伴随插件。
+    familyObserving := uiAccessIndex.ObserveImagePath(
+        "C:\Apps\Suite\dock.exe", {AllowFamilyFallback: true})
+    AssertSnapshotService(familyObserving.IsRunning()
+        && familyObserving.Source == "process-image-family"
+        && familyObserving.ImagePath == "C:\Apps\Suite\Dock_64.exe",
+        "同专属安装目录内的架构后缀切换进程未能识别为同一程序重启")
+    excludedMap := Map()
+    excludedMap.CaseSense := "Off"
+    excludedMap["c:\apps\suite\dock_64.exe"] := true
+    AssertSnapshotService(uiAccessIndex.ObserveImagePath(
+        "C:\Apps\Suite\dock.exe", {
+            AllowFamilyFallback: true,
+            ExcludedPaths: excludedMap
+        }).IsStopped(),
+        "已被其它守护条目占用的同目录同系进程未被排除")
+
+    demoProfile := "C:/" . "Users/Demo"
+    versionedNewExe := demoProfile
+        . "/AppData/Local/Messenger/app-1.0.9016/Messenger.exe"
+    versionedOldExe := demoProfile
+        . "/AppData/Local/Messenger/app-1.0.9015/Messenger.exe"
+    versionedSnap := [
+        {pid: currentTestPid, name: "Messenger.exe",
+            exe: versionedNewExe,
+            identity: "0000000000000200", sessionId: 1},
+        {pid: currentTestPid, name: "Messenger.exe",
+            exe: versionedNewExe,
+            identity: "0000000000000100", sessionId: 1}
+    ]
+    versionedIdx := ProcessSnapshotIndex(versionedSnap, 100, true)
+    versionedObs := versionedIdx.ObserveImagePath(versionedOldExe,
+        {AllowFamilyFallback: true})
+    AssertSnapshotService(versionedObs.IsRunning()
+        && versionedObs.CreationIdentity == "0000000000000100"
+        && ProcessSnapshotIndex.NormalizePath(versionedObs.ImagePath)
+            == ProcessSnapshotIndex.NormalizePath(versionedNewExe),
+        "多进程应用升级到新版本子目录后未能合并同路径实例并识别主进程")
+
+    AssertSnapshotService(ProcessSnapshotIndex.IsRelatedApplicationExecutable(
+        "C:\Apps\Chat\Versions\9.9.15\QQ.exe",
+        "C:\Apps\Chat\Versions\9.9.16\QQ.exe")
+        && ProcessSnapshotIndex.IsRelatedApplicationExecutable(
+            "C:\Program Files\Widget 1.18.0\Widget.exe",
+            "C:\Program Files\Widget 1.19.2\Widget.exe"),
+        "版本化目录或兄弟版本目录升级未被判定为同程序")
+
+    for nonRelatedPath in [
+        "D:\Downloads\updatedock1.19.2_test8.exe",
+        "C:\Apps\Suite\temp_64.exe",
+        "C:\Apps\Suite\UiAccess.exe",
+        "C:\Apps\Suite\Dockmod64.exe",
+        "C:\Apps\Suite\ScreenRound.exe",
+        "C:\Apps\Suite\backup\Dock_64.exe"
+    ] {
+        AssertSnapshotService(
+            !ProcessSnapshotIndex.IsRelatedApplicationExecutable(
+                "C:\Apps\Suite\Dock_64.exe", nonRelatedPath),
+            "辅助工具、升级包或备份副本被错误判定为同系主程序：" nonRelatedPath)
+    }
+    AssertSnapshotService(
+        !ProcessSnapshotIndex.IsRelatedApplicationExecutable(
+            demoProfile . "/Downloads/Tool.exe",
+            demoProfile . "/Downloads/Sub/Tool_64.exe"),
+        "共享下载目录中的同名程序被错误判定为同一专属安装目录")
 }
 
 try {

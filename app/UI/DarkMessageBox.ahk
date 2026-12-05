@@ -6,13 +6,16 @@ CloseDarkMsgBox(mb, ownerLease, &closed) {
         return
     closed := true
     ; 先恢复所有者再销毁弹窗，避免 Windows 因所有者仍禁用而把前台切走。
-    closeContext := WindowHierarchy.Release(ownerLease)
+    closeContext := ""
+    try closeContext := WindowHierarchy.Release(ownerLease)
     try {
         try UnregisterGuiControls(mb.Hwnd)
         try ReleaseApplicationWindowScale(mb.Hwnd)
-        mb.Destroy()
+        try mb.Destroy()
     }
-    finally WindowHierarchy.CompleteClose(closeContext)
+    finally {
+        try WindowHierarchy.CompleteClose(closeContext)
+    }
 }
 
 CalculateDarkDialogLayout(windowWidth, messageHeight, buttonWidths,
@@ -44,6 +47,33 @@ CalculateDarkDialogLayout(windowWidth, messageHeight, buttonWidths,
         BottomY: buttonY + buttonHeight,
         WindowHeight: buttonY + buttonHeight + 15
     }
+}
+
+PresentDarkDialogWindow(mb, options) {
+    mbHwnd := mb.Hwnd
+    scaledOptions := ScaleApplicationShowOptions(options)
+    cloakValue := 1
+    cloakApplied := DllCall("dwmapi\DwmSetWindowAttribute", "Ptr", mbHwnd,
+        "Int", 13, "Int*", cloakValue, "Int", 4, "Int") >= 0
+    try {
+        mb.Show(Trim("NoActivate " scaledOptions))
+        ApplyApplicationWindowScale(mb)
+    } finally {
+        if cloakApplied {
+            uncloakValue := 0
+            DllCall("dwmapi\DwmSetWindowAttribute", "Ptr", mbHwnd,
+                "Int", 13, "Int*", uncloakValue, "Int", 4, "Int")
+        }
+    }
+    DllCall("user32\SetActiveWindow", "Ptr", mbHwnd, "Ptr")
+    foreground := DllCall("user32\GetForegroundWindow", "Ptr")
+    foregroundPid := 0
+    if foreground
+        DllCall("user32\GetWindowThreadProcessId", "Ptr", foreground,
+            "UInt*", &foregroundPid, "UInt")
+    if !foreground || foregroundPid == DllCall(
+            "kernel32\GetCurrentProcessId", "UInt")
+        DllCall("user32\SetForegroundWindow", "Ptr", mbHwnd, "Int")
 }
 
 ShowDarkMsgBox(Message, Title := "", MsgType := "Info", ownerGui := "") {
@@ -107,8 +137,7 @@ ShowDarkMsgBox(Message, Title := "", MsgType := "Info", ownerGui := "") {
     mb.OnEvent("Escape", closeAction)
 
     mbHwnd := mb.Hwnd
-    mb.Show(ScaleApplicationShowOptions("w300 h" layout.WindowHeight))
-    ApplyApplicationWindowScale(mb)
+    PresentDarkDialogWindow(mb, "w300 h" layout.WindowHeight)
     WinWaitClose(mbHwnd) ; 挂起线程等待弹窗销毁，实现阻塞式的主线程停滞
     } catch as msgErr {
         CloseDarkMsgBox(mb, ownerLease, &closed)
@@ -189,8 +218,7 @@ ShowDarkConfirmBox(Message, Title, confirmText, cancelText,
         mb.OnEvent("Close", closeAction)
         mb.OnEvent("Escape", closeAction)
         mbHwnd := mb.Hwnd
-        mb.Show(ScaleApplicationShowOptions("w360 h" layout.WindowHeight))
-        ApplyApplicationWindowScale(mb)
+        PresentDarkDialogWindow(mb, "w360 h" layout.WindowHeight)
         WinWaitClose(mbHwnd)
         return accepted
     } catch as confirmError {
@@ -289,8 +317,7 @@ ShowDarkChoiceBox(Message, Title, choices, ownerGui := "",
         mb.OnEvent("Close", closeAction)
         mb.OnEvent("Escape", closeAction)
         mbHwnd := mb.Hwnd
-        mb.Show(ScaleApplicationShowOptions("w520 h" layout.WindowHeight))
-        ApplyApplicationWindowScale(mb)
+        PresentDarkDialogWindow(mb, "w520 h" layout.WindowHeight)
         ; 缩放会替换各控件字体并触发窗口重绘；立即和延迟各提交一次 owner-draw，
         ; 避免事件提醒首帧只有按钮表面而遗漏文字层。
         RefreshDarkChoiceButtons(choiceButtons, mbHwnd)

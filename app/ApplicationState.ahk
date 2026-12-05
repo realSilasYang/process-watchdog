@@ -7,7 +7,7 @@ class ApplicationState {
         this.mutexHandle := 0
         this.configRepository := WatchdogConfigRepository(
             A_ScriptDir "\watchdog.ini", "", Tr,
-            LocalizationService.GetAllTranslationCatalogs())
+            ObjBindMethod(LocalizationService, "GetAllTranslationCatalogs"))
         this.runtimeSettingsService := RuntimeSettingsService(
             this.configRepository, ParseRetrySequence,
             A_Temp "\ProcessWatchdogLogs")
@@ -154,6 +154,8 @@ class ApplicationState {
             UpdateState: UpdateState
         })
         this.guardRuntime := GuardRuntime(this, {
+            AdoptObservedTarget: AdoptObservedTargetIdentity,
+            CanonicalizePath: GetCanonicalPath,
             ClearProcessIdentity: ClearStateProcessIdentity,
             GetLogFilePath: GetLogFilePath,
             GetTargetSpecs: ObjBindMethod(this.targetSpecsService, "Get"),

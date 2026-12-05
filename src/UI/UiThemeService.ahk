@@ -159,6 +159,9 @@ class UiThemeService {
     }
 
     static DarkPalette() {
+        static palette := 0
+        if IsObject(palette)
+            return palette
         palette := Map()
         palette.CaseSense := "On"
         for pair in [
@@ -198,6 +201,9 @@ class UiThemeService {
     }
 
     static LightPalette() {
+        static palette := 0
+        if IsObject(palette)
+            return palette
         palette := Map()
         palette.CaseSense := "On"
         ; 参考 Fluent 与 Primer 的浅色层级：冷调画布承载近白表面，输入框再用
@@ -254,7 +260,7 @@ class MainSequenceColorPalette {
     static NoneKey := "none"
 
     static Presets() {
-        return [
+        static presets := [
             {Key: "sage", Name: "雾松绿"},
             {Key: "mist", Name: "青灰蓝"},
             {Key: "lavender", Name: "薰衣草紫"},
@@ -263,6 +269,7 @@ class MainSequenceColorPalette {
             {Key: "teal", Name: "静谧青"},
             {Key: "pearl", Name: "珍珠灰"}
         ]
+        return presets
     }
 
     static NormalizeKey(key) {

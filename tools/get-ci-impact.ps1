@@ -31,8 +31,8 @@ function Test-ReleaseEngineeringPath {
     $normalized = $Path.Replace('\', '/')
     if ($normalized -in @('VERSION', '.gitattributes',
             'runtime/application-update.ps1',
+            'runtime/application-update.strings.json',
             'tests/application-update-helper-tests.ps1',
-            'tests/reproducible-build.ps1',
             'tests/reproducible-build.ps1')) {
         return $true
     }

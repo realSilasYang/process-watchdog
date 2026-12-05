@@ -21,7 +21,7 @@ class ProcessObservationReason {
 
 class ProcessObservation {
     __New(status, pid := 0, creationIdentity := "", capturedAtTicks := 0,
-        source := "", reason := "", reasonCode := "") {
+        source := "", reason := "", reasonCode := "", imagePath := "") {
         this.Status := status
         this.PID := pid ? Integer(pid) : 0
         this.CreationIdentity := creationIdentity
@@ -29,12 +29,18 @@ class ProcessObservation {
         this.Source := source
         this.Reason := reason
         this.ReasonCode := reasonCode
+        this.ImagePath := imagePath
     }
 
     static Running(pid, creationIdentity := "", capturedAtTicks := 0,
-        source := "") {
+        source := "", imagePath := "") {
         return ProcessObservation(ProcessObservationStatus.Running, pid,
-            creationIdentity, capturedAtTicks, source)
+            creationIdentity, capturedAtTicks, source, "", "", imagePath)
+    }
+
+    WithImagePath(imagePath) {
+        this.ImagePath := String(imagePath)
+        return this
     }
 
     static Stopped(capturedAtTicks := 0, source := "", reason := "",

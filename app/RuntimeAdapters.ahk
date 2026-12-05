@@ -91,14 +91,28 @@ GetCanonicalPath(path) {
     if (path == "")
         return ""
     path := StrReplace(path, "/", "\")
-    fullPathBuffer := Buffer(32768 * 2, 0)
-    length := DllCall("kernel32\GetFullPathNameW", "Str", path, "UInt", 32768, "Ptr", fullPathBuffer, "Ptr", 0, "UInt")
-    fullPath := length && length < 32768 ? StrGet(fullPathBuffer, length, "UTF-16") : path
-    if FileExist(fullPath) {
-        longPathBuffer := Buffer(32768 * 2, 0)
+    ; 先使用 MAX_PATH 栈级缓冲区避免每次清零 128 KB，超长路径再按需扩容。
+    fullPathBuffer := Buffer(520)
+    length := DllCall("kernel32\GetFullPathNameW", "Str", path,
+        "UInt", 260, "Ptr", fullPathBuffer, "Ptr", 0, "UInt")
+    if (length >= 260) {
+        fullPathBuffer := Buffer(length * 2)
+        length := DllCall("kernel32\GetFullPathNameW", "Str", path,
+            "UInt", length, "Ptr", fullPathBuffer, "Ptr", 0, "UInt")
+    }
+    fullPath := length ? StrGet(fullPathBuffer, length, "UTF-16") : path
+    ; 仅在包含 8.3 短文件名标记时展开长路径，避免常规路径重复触发磁盘元数据查询。
+    if InStr(fullPath, "~") && FileExist(fullPath) {
+        longPathBuffer := Buffer(520)
         longLength := DllCall("kernel32\GetLongPathNameW", "WStr", fullPath,
-            "Ptr", longPathBuffer, "UInt", 32768, "UInt")
-        if (longLength && longLength < 32768)
+            "Ptr", longPathBuffer, "UInt", 260, "UInt")
+        if (longLength >= 260) {
+            longPathBuffer := Buffer(longLength * 2)
+            longLength := DllCall("kernel32\GetLongPathNameW",
+                "WStr", fullPath, "Ptr", longPathBuffer,
+                "UInt", longLength, "UInt")
+        }
+        if longLength
             fullPath := StrGet(longPathBuffer, longLength, "UTF-16")
     }
     if (SubStr(fullPath, 1, 4) == "\\?\")
@@ -135,22 +149,30 @@ LogSlowBackgroundOperation(operationName, startedTicks, thresholdMs := 200) {
         Tr(operationName), elapsedMs))
 }
 
-RegisterPersistedWatchItem(record) {
-    return RegisterApp(record.Path, record.Enabled, record.RunAsAdmin,
+RegisterPersistedWatchItem(record, &populatedMissingIdentity := false) {
+    registered := RegisterApp(record.Path, record.Enabled, record.RunAsAdmin,
         record.WorkDir, record.Args, record.EnvVars, record.ResolvedTarget,
         record.ResolvedTargetManual,
         record.ShortcutArgs, record.Display, record.RuntimePath,
         record.RuntimeArgs, record.ContentHash, record.ContentSize,
         record.HasOwnProp("AskBeforeRestart") && record.AskBeforeRestart)
+    if registered && record.ContentHash == "" {
+        normalizedPath := NormalizeTargetPath(record.Path)
+        if App.appStates.Has(normalizedPath)
+                && App.appStates[normalizedPath].ContentHash != ""
+            populatedMissingIdentity := true
+    }
+    return registered
 }
 
 LoadWatchlistFromConfig() {
     RemoveObsoleteUpgradeState()
+    needsIdentityWrite := false
     loadResult := App.watchlistPersistenceService.Load(
-        RegisterPersistedWatchItem)
+        (record) => RegisterPersistedWatchItem(record, &needsIdentityWrite))
     App.configLoadWarnings := loadResult.Warnings
     App.configRecoveryEntries := loadResult.RecoveryEntries
-    if loadResult.NeedsIdentitySave
+    if loadResult.NeedsIdentitySave && needsIdentityWrite
         SaveAppsToIni()
     if App.configLoadWarnings.Length {
         LogMsg(BuildConfigLoadDiagnostic(App.configLoadWarnings,
@@ -212,6 +234,11 @@ QueryProcessSnapshot(&snapshotReady) {
             try processInfo.exe := process.ExecutablePath
             try processInfo.creation := process.CreationDate
             try processInfo.sessionId := Integer(process.SessionId)
+            ; UIAccess 等高完整性桌面进程在 WMI 中可能返回空镜像路径，
+            ; 使用受限查询句柄补齐完整路径，避免后续索引与快捷方式解析失明。
+            if processInfo.pid > 4 && processInfo.exe == ""
+                processInfo.exe := App.processInspector.GetImagePath(
+                    processInfo.pid)
             if processInfo.pid
                 processInfo.identity := App.processInspector
                     .GetCreationIdentity(processInfo.pid)
@@ -232,11 +259,16 @@ CreateProcessSnapshotIndex(snapshot, capturedAtTicks := 0,
         capturedAtTicks := GetTickCount64()
     return ProcessSnapshotIndex(snapshot, capturedAtTicks,
         supportsCommandLine, GetCanonicalPath,
-        ObjBindMethod(App.processInspector, "GetCreationIdentity"))
+        ObjBindMethod(App.processInspector, "GetCreationIdentity"),
+        ObjBindMethod(App.processInspector, "GetImagePath"))
 }
 
 QuoteCommandLineArgument(argument) {
-    return '"' String(argument) '"'
+    ; 按 Windows CommandLineToArgvW 规则双写引号前及末尾反斜杠，避免盘符根路径吃掉闭合引号。
+    text := String(argument)
+    escaped := RegExReplace(text, '(\\+)"', '$1$1"')
+    escaped := RegExReplace(escaped, '(\\+)$', '$1$1')
+    return '"' escaped '"'
 }
 
 BuildReloadValidationCommand(interpreterPath, scriptPath) {
@@ -302,6 +334,16 @@ WriteApplicationUpdateReadySignal(readyPath, version) {
     }
 }
 
+IsHeadlessWorkerLaunch() {
+    if (A_Args.Length < 1)
+        return false
+    option := StrLower(A_Args[1])
+    return option == "--process-snapshot-worker"
+        || option == "--file-scan-worker"
+        || option == "--content-match-worker"
+        || option == "--send-ctrl-c"
+}
+
 ProcessWorkerCommandClient() {
     if (A_Args.Length < 1)
         return false
@@ -364,24 +406,51 @@ ClearStateProcessIdentity(stateObj, rememberLast := true) {
     stateObj.PID := 0
     stateObj.PIDCreationIdentity := ""
     stateObj.PIDImagePath := ""
+    stateObj.PIDProcessName := ""
     stateObj.PIDElevationState := -1
     stateObj.PIDElevationChecked := false
 }
 
-SetStateProcessIdentity(stateObj, pid, observedCreationIdentity := "") {
+MatchesBoundProcessName(pid, stateObj := "", fallbackTargetPath := "") {
+    expectedName := ""
+    if IsObject(stateObj) {
+        if stateObj.HasOwnProp("PIDProcessName")
+            && stateObj.PIDProcessName != ""
+            expectedName := stateObj.PIDProcessName
+        else if stateObj.HasOwnProp("PIDImagePath")
+            && stateObj.PIDImagePath != ""
+            SplitPath(stateObj.PIDImagePath, &expectedName)
+    }
+    if expectedName == "" && fallbackTargetPath != ""
+        SplitPath(fallbackTargetPath, &expectedName)
+    if expectedName == ""
+        return true
+    try liveName := ProcessGetName(pid)
+    catch
+        return true
+    return liveName == "" || StrLower(liveName) == StrLower(expectedName)
+}
+
+SetStateProcessIdentity(stateObj, pid, observedCreationIdentity := "",
+    observedImagePath := "") {
     pid := pid ? Integer(pid) : 0
     if !pid {
         ClearStateProcessIdentity(stateObj)
         return false
     }
     observedCreationIdentity := String(observedCreationIdentity)
+    observedImagePath := NormalizeTargetPath(String(observedImagePath))
     currentCreationIdentity := ""
     if (stateObj.PID == pid && stateObj.HasOwnProp("PIDCreationIdentity")
         && stateObj.PIDCreationIdentity != "" && ProcessExist(pid)) {
         currentCreationIdentity := App.processInspector.GetCreationIdentity(pid)
-        if (currentCreationIdentity == ""
-            || currentCreationIdentity == stateObj.PIDCreationIdentity)
+        if currentCreationIdentity != "" {
+            if currentCreationIdentity == stateObj.PIDCreationIdentity
+                return true
+        } else if RegExMatch(SubStr(String(stateObj.PIDCreationIdentity),
+            1, 14), "^\d{14}$") && MatchesBoundProcessName(pid, stateObj) {
             return true
+        }
     }
     stateObj.PID := pid
     stateObj.LastKnownPID := pid
@@ -389,7 +458,18 @@ SetStateProcessIdentity(stateObj, pid, observedCreationIdentity := "") {
         ? currentCreationIdentity
         : (observedCreationIdentity != "" ? observedCreationIdentity
             : App.processInspector.GetCreationIdentity(pid))
-    stateObj.PIDImagePath := App.processInspector.GetImagePath(pid)
+    resolvedImagePath := App.processInspector.GetImagePath(pid)
+    stateObj.PIDImagePath := resolvedImagePath != ""
+        ? resolvedImagePath : observedImagePath
+    processName := ""
+    if stateObj.PIDImagePath != ""
+        SplitPath(stateObj.PIDImagePath, &processName)
+    if processName == "" {
+        try processName := ProcessGetName(pid)
+        catch
+            processName := ""
+    }
+    stateObj.PIDProcessName := processName
     stateObj.LastKnownPIDCreationIdentity := stateObj.PIDCreationIdentity
     stateObj.PIDElevationState := -1
     stateObj.PIDElevationChecked := false
@@ -431,6 +511,7 @@ UpdateRunningState(path, stateObj, expectedGeneration := 0) {
         try stateObj.CancelStopPrompt("external-running")
     stateObj.TransitionTo(GuardPhase.Running)
     stateObj.StoppedEvidenceTicks := 0
+    stateObj.StoppedEvidenceCreationTime := ""
     if permissionMismatch {
         if (stateObj.State != mismatchStatus)
             LogMsg(Tr("检测到运行中的目标未使用管理员权限：{1}", path))
@@ -450,11 +531,17 @@ DoesProcessMatchTarget(pid, targetPath, stateObj := "") {
     if stateObj && stateObj.HasOwnProp("PIDCreationIdentity")
         && stateObj.PIDCreationIdentity != "" {
         currentCreation := App.processInspector.GetCreationIdentity(pid)
-        if currentCreation == ""
+        if currentCreation == "" {
+            if !RegExMatch(SubStr(String(stateObj.PIDCreationIdentity),
+                1, 14), "^\d{14}$")
+                || !MatchesBoundProcessName(pid, stateObj, targetPath)
+                return false
+            creationIdentityVerified := true
+        } else if currentCreation != stateObj.PIDCreationIdentity {
             return false
-        if currentCreation != stateObj.PIDCreationIdentity
-            return false
-        creationIdentityVerified := true
+        } else {
+            creationIdentityVerified := true
+        }
     }
     specs := App.targetSpecsService.Get(targetPath, stateObj)
     if creationIdentityVerified
@@ -462,8 +549,12 @@ DoesProcessMatchTarget(pid, targetPath, stateObj := "") {
     switch specs.Probe.Kind {
         case TargetProbeKind.ImagePath:
             imagePath := App.processInspector.GetImagePath(pid)
-            return imagePath != "" && PathsEquivalent(imagePath,
+            return imagePath != "" && (PathsEquivalent(imagePath,
                 specs.Probe.TargetPath)
+                || (IsObject(stateObj)
+                    && stateObj.HasOwnProp("PIDImagePath")
+                    && stateObj.PIDImagePath != ""
+                    && PathsEquivalent(imagePath, stateObj.PIDImagePath)))
         case TargetProbeKind.ProcessName:
             try processName := ProcessGetName(pid)
             catch
@@ -522,8 +613,128 @@ ObserveTarget(target, snapshotIndex := "", maximumSnapshotAgeMs := 0,
     target := NormalizeTargetPath(target)
     stateObj := App.appStates.Has(target) ? App.appStates[target] : ""
     specs := App.targetSpecsService.Get(target, stateObj)
+    observationContext := BuildTargetObservationContext(specs.Probe,
+        stateObj, observationContext)
     return App.targetProbe.Observe(specs.Probe, snapshotIndex,
         maximumSnapshotAgeMs, observationContext)
+}
+
+AdoptObservedTargetIdentity(path, stateObj, observedImagePath) {
+    path := NormalizeTargetPath(path)
+    observedImagePath := NormalizeTargetPath(observedImagePath)
+    if path == "" || observedImagePath == "" || !IsObject(stateObj)
+        return false
+    if !IsSet(App) || !IsObject(App) || !App.HasOwnProp("appStates")
+        || !App.appStates.Has(path) || App.appStates[path] != stateObj
+        || !App.HasOwnProp("targetIdentityService")
+        || !App.HasOwnProp("targetSpecsService")
+        return false
+    if !FileExist(observedImagePath) || DirExist(observedImagePath)
+        return false
+    if App.targetIdentityService.FindConflict(observedImagePath, path) != ""
+        return false
+    SplitPath(path, , , &extension)
+    extension := StrLower(extension)
+    if extension == "lnk" {
+        if stateObj.HasOwnProp("ResolvedTargetManual")
+            && stateObj.ResolvedTargetManual
+            return false
+        if PathsEquivalent(stateObj.ResolvedTarget, observedImagePath)
+            return false
+        stateObj.ResolvedTarget := observedImagePath
+        stateObj.ShortcutTargetSource := "进程升级识别"
+        App.targetSpecsService.Get(path, stateObj, true)
+        try SaveAppsToIni()
+        try LogMsg(Tr("已刷新快捷方式真实进程（{1}）：{2} -> {3}",
+            Tr("安装目录特征"), path, observedImagePath))
+        return true
+    }
+    if extension != "exe" && extension != "com"
+        return false
+    if PathsEquivalent(path, observedImagePath) {
+        if stateObj.HasOwnProp("ActiveExecutablePath")
+            && stateObj.ActiveExecutablePath != "" {
+            stateObj.ActiveExecutablePath := ""
+            App.targetSpecsService.Get(path, stateObj, true)
+        }
+        return false
+    }
+    if stateObj.HasOwnProp("ActiveExecutablePath")
+        && PathsEquivalent(stateObj.ActiveExecutablePath, observedImagePath)
+        return false
+    stateObj.ActiveExecutablePath := observedImagePath
+    App.targetSpecsService.Get(path, stateObj, true)
+    try LogMsg(Tr("已识别同程序升级后的运行路径：{1} -> {2}",
+        path, observedImagePath))
+    return true
+}
+
+BuildTargetObservationContext(probeSpec, stateObj := "",
+    suppliedContext := "") {
+    if !IsObject(probeSpec) || !probeSpec.HasOwnProp("Kind")
+        || probeSpec.Kind != TargetProbeKind.ImagePath {
+        return suppliedContext
+    }
+    priorPid := IsObject(stateObj) && stateObj.HasOwnProp("LastKnownPID")
+        ? stateObj.LastKnownPID : 0
+    priorIdentity := IsObject(stateObj)
+        && stateObj.HasOwnProp("LastKnownPIDCreationIdentity")
+        ? stateObj.LastKnownPIDCreationIdentity : ""
+    minimumCreationTime := IsObject(stateObj)
+        && stateObj.HasOwnProp("StoppedEvidenceCreationTime")
+        ? stateObj.StoppedEvidenceCreationTime : ""
+    allowFamilyFallback := !(IsObject(stateObj)
+        && stateObj.HasOwnProp("ResolvedTargetManual")
+        && stateObj.ResolvedTargetManual)
+    excludedPaths := Map()
+    excludedPaths.CaseSense := "Off"
+    if allowFamilyFallback && IsSet(App) && IsObject(App)
+        && App.HasOwnProp("appStates") && IsObject(App.appStates)
+        && App.HasOwnProp("targetSpecsService")
+        && IsObject(App.targetSpecsService) {
+        for otherPath, otherState in App.appStates {
+            if IsObject(stateObj) && otherState == stateObj
+                continue
+            try {
+                otherSpecs := App.targetSpecsService.Get(otherPath,
+                    otherState)
+                if IsObject(otherSpecs) && otherSpecs.HasOwnProp("Probe")
+                    && otherSpecs.Probe.Kind == TargetProbeKind.ImagePath
+                    && otherSpecs.Probe.TargetPath != "" {
+                    canonicalOther := GetCanonicalPath(
+                        otherSpecs.Probe.TargetPath)
+                    if canonicalOther != ""
+                        excludedPaths[canonicalOther] := true
+                }
+            }
+        }
+    }
+    recentStartSeconds := 0
+    if IsObject(stateObj) {
+        if (stateObj.HasOwnProp("StopPromptPending")
+                && stateObj.StopPromptPending)
+            || (stateObj.HasOwnProp("Phase")
+                && (stateObj.Phase == GuardPhase.Starting
+                    || stateObj.Phase == GuardPhase.Verifying
+                    || stateObj.Phase == GuardPhase.WaitingRestart
+                    || stateObj.Phase == GuardPhase.SuspectedStopped)) {
+            recentStartSeconds := 30
+        }
+    }
+    context := {
+        AllowInaccessibleImageFallback: true,
+        AllowFamilyFallback: allowFamilyFallback,
+        ExcludedPaths: excludedPaths,
+        RecentStartSeconds: recentStartSeconds,
+        PriorPID: priorPid,
+        PriorCreationIdentity: priorIdentity,
+        MinimumCreationTime: minimumCreationTime
+    }
+    if IsObject(suppliedContext) {
+        for propertyName, propertyValue in suppliedContext.OwnProps()
+            context.%propertyName% := propertyValue
+    }
+    return context
 }
 
 IsOneShotTarget(path, resolvedTarget := "") {

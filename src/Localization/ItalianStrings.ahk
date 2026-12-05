@@ -229,8 +229,8 @@ class ItalianStrings {
             "⏳ 验证运行状态...",
                 "⏳ Verifica dello stato di esecuzione...")
         catalog.Set(
-            "⏸️ 已暂停",
-                "⏸️ In pausa")
+            "⏸️ 已暂停守护",
+                "⏸️ Monitoraggio in pausa")
         catalog.Set(
             "⏸️ 暂停",
                 "⏸️ Pausa")
@@ -1638,6 +1638,11 @@ class ItalianStrings {
             "Chiedi il ripristino a partire dall'arresto numero:")
         catalog.Set("每次恢复前询问的起始停止次数必须为 1-9999。",
             "Il numero iniziale di arresti per la conferma del ripristino deve essere compreso tra 1 e 9999.")
+        catalog.Set("七、日志与托盘", "7. Registri e area di notifica")
+        catalog.Set("后台调度任务异常：{1}", "Errore in un'attività pianificata in background: {1}")
+        catalog.Set("进程升级识别", "Riconoscimento aggiornamento processo")
+        catalog.Set("已识别同程序升级后的运行路径：{1} -> {2}",
+            "Rilevato percorso di esecuzione aggiornato per lo stesso programma: {1} -> {2}")
         return catalog
     }
 }

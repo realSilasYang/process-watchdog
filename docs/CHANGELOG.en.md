@@ -7,6 +7,29 @@ categories based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## 🚧 [Unreleased]
 
+## 🎉 Version [2.1.8] - 2026-12-05
+
+This release focuses on **instant UI responsiveness, universal recognition after external program upgrades or restarts, and dark-mode ComboBox polish**.
+
+### 🚀 Improvements
+
+- **Secondary window & popup preloading**: Preloads localization catalogs, UI fonts, SVG icons, and scheduled-task status cache in the background after startup, while keeping frequently used dialogs (Settings with all 5 tabs, Add Item, Application Search, Environment & Launch Settings, Custom Display, Help, About, and Logs) warmed and ready so opening them feels instant.
+- **Universal external restart & upgrade recognition**: Automatically identifies newly launched or upgraded instances of the same program across updated executable paths or shortcut targets using process inspection, installation directories, and file metadata, refreshing the active running path and restoring status to running instead of repeatedly alerting stopped.
+- **Core performance, resource & robustness improvements**: Reuses hashing handles and caches file fingerprints, optimizes process/drive probing, dark-theme palette lookups, and batched layout updates, hardens command-line quoting and configuration validation, and tightens headless startup guards.
+- **Clearer paused status & completed localization**: Renames the paused state label to "Paused Guard" across all 12 supported languages and completes localization strings for upgrade recognition, help sections, and background scheduler notices.
+
+### 🐛 Fixed
+
+- **Dark ComboBox contrast, idle focus border, hover color & dropdown height**: Adds dark owner-draw rendering for ComboBox controls so highlighted items remain readable, removes idle focus border highlights in favor of a subtle divider border, sets the dark hover background to `#005A9E`, and clamps dropdown heights to visible items to eliminate trailing blank space.
+- **Recovery prompt sync & window lifecycle edge cases**: Ensures targets restarted or upgraded externally while awaiting a recovery choice prompt transition back to running automatically, fixes DPI scaling/maximize/minimize layout edge cases, and prevents GDI/USER handle leaks or timer races during rapid window close/rebuild.
+
+### 📦 Release Assets
+
+- **`fonts.zip` (optional font package):** Provides preferred and fallback fonts that must be installed into Windows first; it is not required to run the application.
+- **`process-watchdog-2.1.8-source.zip` (complete source edition):** Includes the AHK source, modules, tests, and documentation without fonts; intended for review, development, or source execution and requires AutoHotkey v2 x64 locally.
+- **`process-watchdog-2.1.8-windows-x64.zip` (complete portable edition, recommended):** Includes the EXE, documentation, licenses, and required runtime resources without fonts; requires no AutoHotkey installation and is intended for long-term use after full extraction.
+- **Everything ([official latest version](https://www.voidtools.com/downloads/)):** Provides the index and background service used by application search; the bundled `Everything64.dll` is only an IPC client and cannot replace Everything itself.
+
 ## 🎉 Version [2.1.7] - 2026-10-23
 
 ### 🚀 Improved
@@ -757,7 +780,8 @@ categories based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   for transient temporary-file locks. Tests report protocol, actual files, and
   cleanup failures separately.
 
-[Unreleased]: https://github.com/realSilasYang/process-watchdog/compare/v2.1.7...HEAD
+[Unreleased]: https://github.com/realSilasYang/process-watchdog/compare/v2.1.8...HEAD
+[2.1.8]: https://github.com/realSilasYang/process-watchdog/releases/tag/v2.1.8
 [2.1.7]: https://github.com/realSilasYang/process-watchdog/releases/tag/v2.1.7
 [2.1.6]: https://github.com/realSilasYang/process-watchdog/releases/tag/v2.1.6
 [2.1.5]: https://github.com/realSilasYang/process-watchdog/releases/tag/v2.1.5

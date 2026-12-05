@@ -33,6 +33,10 @@ class FakeManagedWindowCallbacks {
     RefreshAfterShow(guiObj) {
         this.Events.Push("refresh:" guiObj.Hwnd)
     }
+
+    ResetInteractions(hwnd) {
+        this.Events.Push("reset:" hwnd)
+    }
 }
 
 class FakeManagedGui {
@@ -40,12 +44,18 @@ class FakeManagedGui {
         this.Hwnd := hwnd
         this.Factory := factory
         this.ShowCount := 0
+        this.HideCount := 0
         this.DestroyCount := 0
     }
 
     Show(*) {
         this.ShowCount++
         this.Factory.Events.Push("show:" this.Hwnd)
+    }
+
+    Hide(*) {
+        this.HideCount++
+        this.Factory.Events.Push("hideGui:" this.Hwnd)
     }
 
     Destroy(*) {
@@ -170,7 +180,8 @@ RunManagedWindowTests() {
             "HideTransientWindows"),
         UnregisterControls: ObjBindMethod(callbacks, "UnregisterControls"),
         ReleaseIcons: ObjBindMethod(callbacks, "ReleaseIcons"),
-        RefreshAfterShow: ObjBindMethod(callbacks, "RefreshAfterShow")
+        RefreshAfterShow: ObjBindMethod(callbacks, "RefreshAfterShow"),
+        ResetInteractions: ObjBindMethod(callbacks, "ResetInteractions")
     }, hierarchy, ObjBindMethod(factory, "Create"),
         ObjBindMethod(factory, "IsWindow"))
     ManagedWindow.ConfigureLifecycle(lifecycle)
@@ -262,6 +273,56 @@ RunManagedWindowTests() {
     AssertManagedWindow(!InStr(JoinManagedEvents(events), "acquire:"),
         "独立窗口错误取得了所有者租约")
     standaloneWindow.DestroyGui()
+
+    callbacks.FailRestore := false
+    events.Length := 0
+    warmWindow := ManagedWindow()
+    AssertManagedWindow(warmWindow.CreateWarmOwnedGui(owner,
+        "-MinimizeBox", "warm") && warmWindow.HasWarmGui(owner)
+        && !warmWindow.IsOpen() && !warmWindow.ownerLease,
+        "热驻留窗口预创建时不应处于打开态或提前锁定父窗口")
+    warmGui := warmWindow.gui
+    AssertManagedWindowEqual("create:+Owner10 -MinimizeBox:warm",
+        JoinManagedEvents(events),
+        "热驻留窗口预创建不应触发前台交互清理或获取租约")
+
+    events.Length := 0
+    AssertManagedWindow(warmWindow.ActivateWarmOwnedGui(owner)
+        && warmWindow.IsOpen() && warmWindow.ownerLease,
+        "热驻留窗口激活后没有进入打开态并登记父窗口租约")
+    AssertManagedWindowEqual(
+        "restore|hide|acquire:10:" warmGui.Hwnd,
+        JoinManagedEvents(events),
+        "热驻留窗口激活顺序不正确")
+
+    events.Length := 0
+    AssertManagedWindow(warmWindow.HideWarmGui() && !warmWindow.IsOpen()
+        && warmWindow.HasWarmGui(owner) && !warmWindow.ownerLease
+        && warmGui.DestroyCount == 0 && warmGui.HideCount == 1,
+        "热驻留窗口隐藏关闭后应释放租约但保留底层窗口句柄")
+    AssertManagedWindowEqual(
+        "release:" warmGui.Hwnd "|reset:" warmGui.Hwnd
+            "|hideGui:" warmGui.Hwnd "|complete:10",
+        JoinManagedEvents(events),
+        "热驻留窗口隐藏关闭没有遵循释放租约、复位交互、隐藏与激活回交顺序")
+
+    events.Length := 0
+    AssertManagedWindow(warmWindow.ActivateWarmOwnedGui(owner)
+        && warmWindow.gui == warmGui && warmWindow.IsOpen(),
+        "热驻留窗口二次打开没有复用既有窗口句柄")
+    AssertManagedWindow(!InStr(JoinManagedEvents(events), "create:"),
+        "热驻留窗口二次打开不应重新创建窗口")
+
+    events.Length := 0
+    warmWindow.DestroyWarmGui()
+    AssertManagedWindow(!warmWindow.gui && !warmWindow.HasWarmGui(owner)
+        && warmGui.DestroyCount == 1,
+        "热驻留窗口彻底关闭时没有销毁句柄并清理状态")
+    AssertManagedWindowEqual(
+        "release:" warmGui.Hwnd "|unregister:" warmGui.Hwnd
+            "|destroy:" warmGui.Hwnd "|icons:" warmGui.Hwnd "|complete:10",
+        JoinManagedEvents(events),
+        "热驻留窗口彻底关闭没有释放全部注册资源")
 }
 
 try {

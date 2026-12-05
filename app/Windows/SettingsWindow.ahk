@@ -28,6 +28,7 @@ class SettingsWindow extends ManagedWindow {
         this.fontDropDownCommandHandler := ObjBindMethod(this,
             "OnFontDropDownCommand")
         this.fontDropDownCommandRegistered := false
+        this.fontListPopulated := false
         this.fontRefreshInProgress := false
         this.intervalLabel := ""
         this.intervalEdit := ""
@@ -57,20 +58,66 @@ class SettingsWindow extends ManagedWindow {
         this.shortcutFeedbackTimer := 0
         this.shortcutFeedbackGeneration := 0
         this.taskButton := ""
+        this.lastTaskVisualKey := ""
         this.taskStatusTimer := ObjBindMethod(this,
             "RefreshTaskStatusAfterTabShow")
         this.saveButton := ""
         this.cancelButton := ""
     }
 
+    Prewarm() {
+        if this.IsOpen() || this.HasWarmGui(this.owner)
+            return true
+        if !IsObject(this.owner)
+            return false
+        if !this.CreateWarmOwnedGui(this.owner, "-MinimizeBox -MaximizeBox",
+                Tr("进程守护小助手设置"))
+            return false
+        try {
+            this.BuildWindowContents()
+            ShowApplicationWindow(this.gui,
+                "Hide Center w" this.layout.WindowWidth
+                " h" this.layout.WindowHeight,
+                ObjBindMethod(this, "ApplyDisplayComboBoxThemes", false))
+            return true
+        } catch as prewarmErr {
+            this.Shutdown()
+            throw prewarmErr
+        }
+    }
+
     Show(*) {
         if this.ShowExisting()
             return
+
+        if this.HasWarmGui(this.owner) {
+            this.SyncControlsFromApp()
+            if !this.ActivateWarmOwnedGui(this.owner)
+                return
+            ShowApplicationWindow(this.gui,
+                "Center w" this.layout.WindowWidth
+                " h" this.layout.WindowHeight)
+            this.ScheduleSilentTaskRefreshIfStale()
+            return
+        }
 
         if !this.CreateOwnedGui(this.owner, "-MinimizeBox -MaximizeBox",
                 Tr("进程守护小助手设置"))
             return
         try {
+            this.BuildWindowContents()
+            ShowApplicationWindow(this.gui,
+                "Center w" this.layout.WindowWidth
+                " h" this.layout.WindowHeight,
+                ObjBindMethod(this, "ApplyDisplayComboBoxThemes", false))
+            this.ScheduleSilentTaskRefreshIfStale()
+        } catch as openErr {
+            this.Shutdown()
+            throw openErr
+        }
+    }
+
+    BuildWindowContents() {
         this.gui.OnEvent("Escape", ObjBindMethod(this, "Close"))
         this.gui.OnEvent("Close", ObjBindMethod(this, "Close"))
         isCompact := LocalizationService.UsesCompactLayout()
@@ -85,6 +132,7 @@ class SettingsWindow extends ManagedWindow {
         this.tabControls := []
         this.tabBuilt := []
         this.activeTab := 0
+        this.lastTaskVisualKey := ""
         Loop 5
             this.tabControls.Push([])
         Loop 5
@@ -154,36 +202,49 @@ class SettingsWindow extends ManagedWindow {
         this.languageDropDown := this.AddTabControl(1, this.gui.Add(
             "DropDownList", "x" displayFieldX " y" (displayFieldFirstY
                 + displayDropDownOffset) " w"
-                displayFieldWidth " Choose"
-                selectedLanguageIndex " Background" UiThemeService.Color("Input")
-                    " c" UiThemeService.Color("Text") " -Border -E0x200",
+                displayFieldWidth " +0x210 Choose"
+                selectedLanguageIndex
+                " c" UiThemeService.Color("Text") " -Border -E0x200",
                 AddComboBoxDisplayPadding(languageLabels)))
-        ApplyDarkComboBoxTheme(this.languageDropDown.Hwnd)
         this.fontLabel := this.AddDisplayFieldHeader(displayFieldFirstY
             + displayFieldRowGap,
             Tr("界面内容字体："), "type.svg", "FontIcon")
-        fontLabels := [Tr("跟随语言默认（{1}）",
-            LocalizationService.GetLanguageDefaultUiFontName())]
+        ; 在预热构建期一次性填入完整系统已安装字体列表，使展开下拉框无需临时枚举与重建。
+        defaultFontName := LocalizationService.GetLanguageDefaultUiFontName()
+        installedFonts := LocalizationService.GetInstalledUiFontNames()
+        fontLabels := [Tr("跟随语言默认（{1}）", defaultFontName)]
         this.fontValues := ["auto"]
         selectedFontIndex := 1
-        for installedFont in LocalizationService.GetInstalledUiFontNames() {
+        requestedFont := Trim(String(App.uiFont))
+        for installedFont in installedFonts {
             this.fontValues.Push(installedFont)
             fontLabels.Push(installedFont)
-            if StrLower(installedFont) == StrLower(App.uiFont)
+            if requestedFont != "" && StrLower(installedFont) == StrLower(requestedFont)
                 selectedFontIndex := this.fontValues.Length
         }
+        if selectedFontIndex == 1 && requestedFont != ""
+                && StrLower(requestedFont) != "auto" {
+            this.fontValues.Push(requestedFont)
+            fontLabels.Push(requestedFont)
+            selectedFontIndex := this.fontValues.Length
+        }
+        this.fontListPopulated := true
+        this.fontDropDownTopIndex := Max(0, selectedFontIndex - 1)
         fontDropDownRows := 12
         this.fontDropDown := this.AddTabControl(1, this.gui.Add(
             "DropDownList", "x" displayFieldX " y" (displayFieldFirstY
                 + displayFieldRowGap + displayDropDownOffset) " w"
-                displayFieldWidth
-                " r" fontDropDownRows " Choose"
-                selectedFontIndex " Background" UiThemeService.Color("Input")
-                    " c" UiThemeService.Color("Text") " -Border -E0x200",
+                displayFieldWidth " +0x210 Choose"
+                selectedFontIndex
+                " c" UiThemeService.Color("Text") " -Border -E0x200",
                 AddComboBoxDisplayPadding(fontLabels)))
-        ApplyDarkComboBoxTheme(this.fontDropDown.Hwnd)
-        OnMessage(Win32.WM_COMMAND, this.fontDropDownCommandHandler)
-        this.fontDropDownCommandRegistered := true
+        ; 使用 CB_SETMINVISIBLE 控制最大弹出可见行数，避免传统 rN 样式在缩放重定位后压缩列表高度。
+        SendMessage(Win32.CB_SETMINVISIBLE, fontDropDownRows, 0,
+            this.fontDropDown.Hwnd)
+        if !this.fontDropDownCommandRegistered {
+            OnMessage(Win32.WM_COMMAND, this.fontDropDownCommandHandler)
+            this.fontDropDownCommandRegistered := true
+        }
 
         this.themeLabel := this.AddDisplayFieldHeader(displayFieldFirstY
             + displayFieldRowGap * 2,
@@ -198,11 +259,10 @@ class SettingsWindow extends ManagedWindow {
         this.themeDropDown := this.AddTabControl(1, this.gui.Add(
             "DropDownList", "x" displayFieldX " y" (displayFieldFirstY
                 + displayFieldRowGap * 2 + displayDropDownOffset) " w"
-                displayFieldWidth " Choose"
-                selectedThemeIndex " Background" UiThemeService.Color("Input")
-                    " c" UiThemeService.Color("Text") " -Border -E0x200",
+                displayFieldWidth " +0x210 Choose"
+                selectedThemeIndex
+                " c" UiThemeService.Color("Text") " -Border -E0x200",
                 AddComboBoxDisplayPadding(themeLabels)))
-        ApplyDarkComboBoxTheme(this.themeDropDown.Hwnd)
         this.scaleLabel := this.AddDisplayFieldHeader(displayFieldFirstY
             + displayFieldRowGap * 3,
             Tr("界面缩放："), "scan-search.svg", "DisplayIcon")
@@ -217,14 +277,19 @@ class SettingsWindow extends ManagedWindow {
         this.scaleDropDown := this.AddTabControl(1, this.gui.Add(
             "DropDownList", "x" displayFieldX " y" (displayFieldFirstY
                 + displayFieldRowGap * 3 + displayDropDownOffset) " w"
-                displayFieldWidth " Choose" selectedScaleIndex
-                " Background" UiThemeService.Color("Input")
-                    " c" UiThemeService.Color("Text") " -Border -E0x200",
+                displayFieldWidth " +0x210 Choose" selectedScaleIndex
+                " c" UiThemeService.Color("Text") " -Border -E0x200",
                 AddComboBoxDisplayPadding(scaleLabels)))
-        ApplyDarkComboBoxTheme(this.scaleDropDown.Hwnd)
         this.tabBuilt[1] := true
 
-        ; 显示页先完成布局并立即展示；其余页面在首次切换时创建。
+        ; 启动阶段一次性构建全部五个选项卡页面，切页时只切换可见性而不再现场创建控件。
+        this.activeTab := 1
+        this.BuildStartupTab()
+        this.BuildMonitoringTab()
+        this.BuildStopPolicyTab()
+        this.BuildLogTab()
+        this.activeTab := 0
+
         actionGroupX := Floor((windowWidth - 154) / 2)
         this.saveButton := this.gui.Add("Text", "x" actionGroupX " y"
             actionY " w72 h28 Center 0x200 Background"
@@ -239,15 +304,102 @@ class SettingsWindow extends ManagedWindow {
         RegisterButtonClick(this.saveButton, ObjBindMethod(this, "Save"), ButtonFeedbackMode.Dismissive)
         RegisterButtonClick(this.cancelButton, ObjBindMethod(this, "Close"), ButtonFeedbackMode.Dismissive)
         this.SwitchTab(1)
-        ShowApplicationWindow(this.gui, "w" windowWidth " h" windowHeight)
-        ; 原生控件首次显示时可能重建主题句柄，显示后再同步一次收起区和弹出列表。
-        ApplyDarkComboBoxTheme(this.languageDropDown.Hwnd)
-        ApplyDarkComboBoxTheme(this.fontDropDown.Hwnd)
-        ApplyDarkComboBoxTheme(this.themeDropDown.Hwnd)
-        ApplyDarkComboBoxTheme(this.scaleDropDown.Hwnd)
-        } catch as openErr {
-            this.Close()
-            throw openErr
+    }
+
+    SyncControlsFromApp() {
+        this.CancelShortcutFeedback()
+        if this.languageDropDown {
+            selectedLanguageIndex := 1
+            for choiceIndex, code in this.languageCodes {
+                if code == App.uiLanguage {
+                    selectedLanguageIndex := choiceIndex
+                    break
+                }
+            }
+            if this.languageDropDown.Value != selectedLanguageIndex
+                this.languageDropDown.Value := selectedLanguageIndex
+        }
+        if this.fontDropDown {
+            selectedFontIndex := 1
+            requestedFont := Trim(String(App.uiFont))
+            if requestedFont != "" && StrLower(requestedFont) != "auto" {
+                for fontIndex, fontValue in this.fontValues {
+                    if StrLower(fontValue) == StrLower(requestedFont) {
+                        selectedFontIndex := fontIndex
+                        break
+                    }
+                }
+            }
+            if this.fontDropDown.Value != selectedFontIndex
+                this.fontDropDown.Value := selectedFontIndex
+            this.fontDropDownTopIndex := Max(0, selectedFontIndex - 1)
+        }
+        if this.themeDropDown {
+            selectedThemeIndex := 1
+            for themeIndex, themeCode in this.themeValues {
+                if themeCode == App.uiTheme {
+                    selectedThemeIndex := themeIndex
+                    break
+                }
+            }
+            if this.themeDropDown.Value != selectedThemeIndex
+                this.themeDropDown.Value := selectedThemeIndex
+        }
+        if this.scaleDropDown {
+            selectedScaleIndex := 1
+            for scaleIndex, scaleValue in this.scaleValues {
+                if scaleValue == App.uiScale {
+                    selectedScaleIndex := scaleIndex
+                    break
+                }
+            }
+            if this.scaleDropDown.Value != selectedScaleIndex
+                this.scaleDropDown.Value := selectedScaleIndex
+        }
+        if this.runAsAdministratorCheck
+            this.runAsAdministratorCheck.Value := App.runAsAdministrator ? 1 : 0
+        if this.checkUpdatesOnStartupCheck
+            this.checkUpdatesOnStartupCheck.Value :=
+                App.checkUpdatesOnStartup ? 1 : 0
+        if this.showAtStartupCheck
+            this.showAtStartupCheck.Value := App.showAtStartup ? 1 : 0
+        if this.intervalEdit
+            this.intervalEdit.Value := String(App.checkInterval)
+        if this.retryEdit
+            this.retryEdit.Value := App.retrySequence
+        if this.recursiveImportCheck
+            this.recursiveImportCheck.Value := App.recursiveBatchImport ? 1 : 0
+        if this.gracefulStopEdit
+            this.gracefulStopEdit.Value := String(App.gracefulStopSeconds)
+        if this.ctrlCWaitEdit
+            this.ctrlCWaitEdit.Value := String(App.ctrlCWaitSeconds)
+        if this.forceTerminateCheck
+            this.forceTerminateCheck.Value := App.allowForceTerminate ? 1 : 0
+        if this.logMaxEdit
+            this.logMaxEdit.Value := String(App.logMaxEntries)
+        if this.logRetentionEdit
+            this.logRetentionEdit.Value := String(App.logRetentionDays)
+        if this.logDirEdit {
+            this.logDirEdit.Value := App.logDirectory
+            ShowSingleLineEditFromStart(this.logDirEdit)
+        }
+        if this.clearLogsOnStartupCheck
+            this.clearLogsOnStartupCheck.Value :=
+                App.clearLogsOnStartup ? 1 : 0
+        this.UpdateTaskButtonStatus(true)
+        this.SwitchTab(1)
+    }
+
+    ScheduleSilentTaskRefreshIfStale() {
+        if GetTickCount64() - WatchdogTaskStatusCache.UpdatedTicks > 15000
+            SetTimer(this.taskStatusTimer, -80)
+    }
+
+    ApplyDisplayComboBoxThemes(redrawNow := true) {
+        for combo in [this.languageDropDown, this.fontDropDown,
+                this.themeDropDown, this.scaleDropDown] {
+            if combo
+                ApplyDarkComboBoxTheme(combo.Hwnd, redrawNow)
         }
     }
 
@@ -320,12 +472,13 @@ class SettingsWindow extends ManagedWindow {
             "x" fieldLayout.X " y" y " w" iconSize " h" iconSize
                 " Center 0x200 Background" UiThemeService.Color("Window"),
             ""))
-        ; 禁用的同色圆角控件只承担 SVG 绘制，不进入 Tab 顺序，也没有悬浮背景。
+        ; 禁用的同色圆角控件只承担 SVG 绘制，不进入 Tab 顺序，也不注册输入子类和辅助功能。
         RegisterHoverButton(iconControl, UiThemeService.Color("Window"),
-            UiThemeService.Color("Window"), UiThemeService.Color("Window"))
+            UiThemeService.Color("Window"), UiThemeService.Color("Window"),
+            "", "center", 4, false)
         SetButtonLucideIcon(iconControl, iconName, 22, 0,
             "theme:" iconColorRole)
-        SetRegisteredButtonEnabled(iconControl, false)
+        iconControl.Enabled := false
         return this.AddTabControl(1, this.gui.Add("Text",
             "x" (fieldLayout.X + 32) " y" y " w"
                 (fieldLayout.Width - 32)
@@ -474,16 +627,14 @@ class SettingsWindow extends ManagedWindow {
         RegisterHoverButton(this.taskButton, UiThemeService.Color("Toolbar"))
         SetButtonLucideIcon(this.shortcutButton, "square-plus.svg", 14, 6,
             "theme:BrowseIcon")
-        ; 任务状态只在该页首次显示后查询，创建阶段保持中性加载状态。
-        SetButtonLucideIcon(this.taskButton, "loader-circle.svg", 14, 6,
-            "theme:InitializingIcon")
-        SetRegisteredButtonEnabled(this.taskButton, false)
         RegisterButtonClick(this.shortcutButton,
             ObjBindMethod(this, "CreateShortcut"))
         RegisterButtonClick(this.taskButton,
             ObjBindMethod(this, "ToggleTaskAction"))
         this.shortcutFeedbackText.Visible := false
         this.tabBuilt[2] := true
+        ; 直接采用启动期已缓存的计划任务状态，消除切换到启动页时的等待占位符。
+        this.UpdateTaskButtonStatus(true)
     }
 
     BuildMonitoringTab() {
@@ -604,7 +755,7 @@ class SettingsWindow extends ManagedWindow {
     }
 
     OnFontDropDownCommand(wParam, lParam, *) {
-        ; 只处理字体控件的展开和关闭通知，避免其它下拉框触发字体枚举。
+        ; 字体列表已在启动预热期完整装载；展开时仅恢复滚动位置，不再现场枚举重建。
         if !this.fontDropDownCommandRegistered || !this.IsOpen()
             || !this.fontDropDown || lParam != this.fontDropDown.Hwnd
             return
@@ -613,9 +764,14 @@ class SettingsWindow extends ManagedWindow {
             this.CaptureFontDropDownTopIndex()
             return
         }
+        if notificationCode == 3 && !this.fontListPopulated {
+            this.RefreshFontDropDown(false)
+            return
+        }
         if notificationCode != Win32.CBN_DROPDOWN
             return
-        this.RefreshFontDropDown()
+        if !this.fontListPopulated
+            this.RefreshFontDropDown(false)
         this.RestoreFontDropDownTopIndex()
     }
 
@@ -632,25 +788,30 @@ class SettingsWindow extends ManagedWindow {
     RestoreFontDropDownTopIndex() {
         if !this.fontDropDown || !this.fontValues.Length
             return false
-        topIndex := Max(0, Min(this.fontDropDownTopIndex,
-            this.fontValues.Length - 1))
+        minVisible := SendMessage(0x1702, 0, 0, this.fontDropDown.Hwnd)
+        visibleRows := minVisible > 0 ? minVisible : 12
+        maxTopIndex := Max(0, this.fontValues.Length - visibleRows)
+        topIndex := Max(0, Min(this.fontDropDownTopIndex, maxTopIndex))
         SendMessage(Win32.CB_SETTOPINDEX, topIndex, 0,
             this.fontDropDown.Hwnd)
         return true
     }
 
-    RefreshFontDropDown(*) {
+    RefreshFontDropDown(forceRescan := true, *) {
         if this.fontRefreshInProgress || !this.IsOpen()
             || !this.fontDropDown
             return false
         this.fontRefreshInProgress := true
+        comboHwnd := this.fontDropDown.Hwnd
+        redrawSuspended := false
         try {
             selectedFont := "auto"
             selectedIndex := this.fontDropDown.Value
             if selectedIndex >= 1 && selectedIndex <= this.fontValues.Length
                 selectedFont := this.fontValues[selectedIndex]
 
-            LocalizationService.RefreshInstalledUiFontNames()
+            if forceRescan
+                LocalizationService.RefreshInstalledUiFontNames()
             defaultFontName := LocalizationService
                 .GetLanguageDefaultUiFontName()
             refreshedFonts := LocalizationService.GetInstalledUiFontNames()
@@ -664,16 +825,32 @@ class SettingsWindow extends ManagedWindow {
                     refreshedSelection := refreshedValues.Length
             }
 
-            ; 删除条目可能让原生 ComboBox 重建弹出列表句柄，先撤销旧注册，
-            ; 更新完成后再应用深色主题和滚动条绘制。
-            UnregisterDarkComboBoxTheme(this.fontDropDown.Hwnd)
+            ; 批量填充数百个字体项前暂停控件重绘并预分配存储，避免逐条触发重算与闪烁。
+            UnregisterDarkComboBoxTheme(comboHwnd)
+            DllCall("user32\SendMessageW", "Ptr", comboHwnd,
+                "UInt", Win32.WM_SETREDRAW, "Ptr", false, "Ptr", 0, "Ptr")
+            redrawSuspended := true
             this.fontDropDown.Delete()
+            DllCall("user32\SendMessageW", "Ptr", comboHwnd,
+                "UInt", 0x0158, "UPtr", fontLabels.Length,
+                "Ptr", fontLabels.Length * 64, "Ptr")
             this.fontDropDown.Add(AddComboBoxDisplayPadding(fontLabels))
             this.fontValues := refreshedValues
             this.fontDropDown.Value := refreshedSelection
-            ApplyDarkComboBoxTheme(this.fontDropDown.Hwnd)
+            this.fontListPopulated := true
+            DllCall("user32\SendMessageW", "Ptr", comboHwnd,
+                "UInt", Win32.WM_SETREDRAW, "Ptr", true, "Ptr", 0, "Ptr")
+            redrawSuspended := false
+            ApplyDarkComboBoxTheme(comboHwnd)
             return true
-        } finally this.fontRefreshInProgress := false
+        } finally {
+            if redrawSuspended && DllCall("user32\IsWindow", "Ptr", comboHwnd,
+                    "Int") {
+                DllCall("user32\SendMessageW", "Ptr", comboHwnd,
+                    "UInt", Win32.WM_SETREDRAW, "Ptr", true, "Ptr", 0, "Ptr")
+            }
+            this.fontRefreshInProgress := false
+        }
     }
 
     SuspendTabRedraw() {
@@ -770,7 +947,7 @@ class SettingsWindow extends ManagedWindow {
             }
             this.activeTab := index
             if index == 2 && this.taskButton
-                SetTimer(this.taskStatusTimer, -1)
+                this.ScheduleSilentTaskRefreshIfStale()
             return true
         } finally this.ResumeTabRedraw(redrawTransaction)
     }
@@ -1024,34 +1201,41 @@ class SettingsWindow extends ManagedWindow {
         this.Close()
     }
 
-    UpdateTaskButtonStatus() {
-        if !this.taskButton || Type(this.taskButton) != "Gui.Text"
+    UpdateTaskButtonStatus(useCachedOnly := false) {
+        if !this.gui || !this.taskButton || Type(this.taskButton) != "Gui.Text"
             return false
-        task := GetWatchdogTask()
-        if !this.IsOpen() || !this.taskButton
+        status := useCachedOnly
+            ? WatchdogTaskStatusCache.EnsureLoaded()
+            : WatchdogTaskStatusCache.Refresh()
+        if !this.gui || !this.taskButton
             || Type(this.taskButton) != "Gui.Text"
             return false
-        if !task {
-            this.taskButton.Text := Tr("开启")
+        expectedRunLevel := App.runAsAdministrator ? 1 : 0
+        if !status.Exists {
+            buttonText := Tr("开启")
             iconName := "play.svg"
             iconColorRole := "SuccessIcon"
-        } else if IsOwnedWatchdogTask(task)
-                && WatchdogTaskRunLevelMatches(task,
-                    App.runAsAdministrator) {
-            this.taskButton.Text := Tr("关闭")
+        } else if status.Owned && status.RunLevel == expectedRunLevel {
+            buttonText := Tr("关闭")
             iconName := "power.svg"
             iconColorRole := "StrongDangerIcon"
-        } else if IsProjectWatchdogTask(task) {
-            this.taskButton.Text := Tr("切换")
+        } else if status.ProjectOwned {
+            buttonText := Tr("切换")
             iconName := "repeat-2.svg"
             iconColorRole := "RelocationIcon"
         } else {
-            this.taskButton.Text := Tr("冲突")
+            buttonText := Tr("冲突")
             iconName := "triangle-alert.svg"
             iconColorRole := "WarningIcon"
         }
-        SetButtonLucideIcon(this.taskButton, iconName, 14, 6,
-            "theme:" iconColorRole)
+        visualKey := buttonText "|" iconName "|" iconColorRole "|"
+            . UiThemeService.GetActualTheme()
+        if this.lastTaskVisualKey != visualKey {
+            this.lastTaskVisualKey := visualKey
+            this.taskButton.Text := buttonText
+            SetButtonLucideIcon(this.taskButton, iconName, 14, 6,
+                "theme:" iconColorRole)
+        }
         SetRegisteredButtonEnabled(this.taskButton, true)
         return true
     }
@@ -1060,10 +1244,20 @@ class SettingsWindow extends ManagedWindow {
         try SetTimer(this.taskStatusTimer, 0)
         if !this.IsOpen()
             return false
-        return this.UpdateTaskButtonStatus()
+        return this.UpdateTaskButtonStatus(false)
     }
 
     Close(*) {
+        try SetTimer(this.taskStatusTimer, 0)
+        this.CancelShortcutFeedback()
+        if this.warmKeepAlive {
+            this.HideWarmGui()
+            return
+        }
+        this.Shutdown()
+    }
+
+    Shutdown(*) {
         try SetTimer(this.taskStatusTimer, 0)
         this.CancelShortcutFeedback()
         if this.fontDropDownCommandRegistered {
@@ -1079,7 +1273,7 @@ class SettingsWindow extends ManagedWindow {
             try UnregisterDarkComboBoxTheme(this.themeDropDown.Hwnd)
         if this.scaleDropDown
             try UnregisterDarkComboBoxTheme(this.scaleDropDown.Hwnd)
-        this.DestroyGui()
+        this.DestroyWarmGui()
         this.tabButtons := []
         this.tabButtonPages := []
         this.tabControls := []
@@ -1100,6 +1294,7 @@ class SettingsWindow extends ManagedWindow {
         this.scaleLabel := ""
         this.scaleDropDown := ""
         this.scaleValues := []
+        this.fontListPopulated := false
         this.fontRefreshInProgress := false
         this.intervalLabel := ""
         this.intervalEdit := ""
@@ -1128,6 +1323,7 @@ class SettingsWindow extends ManagedWindow {
         this.shortcutFeedbackText := ""
         this.shortcutFeedbackTimer := 0
         this.taskButton := ""
+        this.lastTaskVisualKey := ""
         this.saveButton := ""
         this.cancelButton := ""
     }

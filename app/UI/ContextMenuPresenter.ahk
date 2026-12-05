@@ -513,7 +513,10 @@ class ContextMenuPresenter {
 }
 
 OnMeasureApplicationControl(wParam, lParam, msg, hwnd) {
-    return ContextMenuPresenter.HandleMeasure(lParam)
+    menuResult := ContextMenuPresenter.HandleMeasure(lParam)
+    if menuResult != ""
+        return menuResult
+    return DarkComboBoxListThemeRegistry.HandleMeasureItem(lParam, hwnd)
 }
 
 ShutdownContextMenuPresenter(*) {

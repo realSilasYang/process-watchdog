@@ -18,17 +18,66 @@ class LogWindow extends ManagedWindow {
         this.renderedRevision := 0
     }
 
+    Prewarm() {
+        if this.IsOpen() || this.HasWarmGui(this.mainOwner)
+            return true
+        minWidth := UiScaleService.Scale(420)
+        minHeight := UiScaleService.Scale(280)
+        if !this.CreateWarmStandaloneGui("+Resize +MaximizeBox +MinSize"
+                minWidth "x" minHeight, Tr("运行日志"))
+            return false
+        try {
+            this.BuildWindowContents()
+            ShowApplicationWindow(this.gui, "Hide Center w620 h320")
+            this.gui.OnEvent("Size", ObjBindMethod(this, "OnResize"))
+            return true
+        } catch as prewarmErr {
+            this.Shutdown()
+            throw prewarmErr
+        }
+    }
+
     Show(ownerGui := "", *) {
         if this.ShowExisting()
             return
         this.owner := ownerGui ? ownerGui : this.mainOwner
-        if !this.CreateStandaloneGui("+Resize +MaximizeBox +MinSize420x280",
-            Tr("运行日志"))
+
+        if this.HasWarmGui(this.mainOwner) {
+            this.textEdit.Value := GetLogText()
+            this.renderedRevision := App.logRevision
+            SendMessage(Win32.EM_SETSEL, 0, 0, this.textEdit.Hwnd)
+            this.contentPixelWidth := 0
+            this.contentPixelHeight := 0
+            if !this.ActivateWarmStandaloneGui()
+                return
+            ShowApplicationWindow(this.gui, "Center w620 h320")
+            SetTimer(this.initialLayoutTimer, -1)
+            SetTimer(this.refreshTimer, 500)
+            return
+        }
+
+        minWidth := UiScaleService.Scale(420)
+        minHeight := UiScaleService.Scale(280)
+        if !this.CreateStandaloneGui("+Resize +MaximizeBox +MinSize"
+                minWidth "x" minHeight, Tr("运行日志"))
             return
         try {
+            this.BuildWindowContents()
+            ShowApplicationWindow(this.gui, "Center w620 h320")
+            ; 必须在首次窗口缩放完成后再注册 Size 事件，避免初始映射把控件二次放大。
+            this.gui.OnEvent("Size", ObjBindMethod(this, "OnResize"))
+            ; 先让窗口和日志正文进入屏幕，下一次消息循环再逐行测量滚动范围。
+            SetTimer(this.initialLayoutTimer, -1)
+            SetTimer(this.refreshTimer, 500)
+        } catch as openErr {
+            this.Close()
+            throw openErr
+        }
+    }
+
+    BuildWindowContents() {
         this.gui.OnEvent("Escape", ObjBindMethod(this, "Close"))
         this.gui.OnEvent("Close", ObjBindMethod(this, "Close"))
-        this.gui.OnEvent("Size", ObjBindMethod(this, "OnResize"))
         InitializeApplicationWindow(this.gui)
         this.textEdit := this.gui.Add("Edit", "x10 y10 w600 h260 ReadOnly Multi VScroll HScroll -Wrap Background"
             UiThemeService.Color("Surface") " c" UiThemeService.Color("Text")
@@ -49,24 +98,21 @@ class LogWindow extends ManagedWindow {
         DllCall("user32\ShowScrollBar", "Ptr", this.textEdit.Hwnd, "Int", Win32.SB_BOTH, "Int", 0)
         this.horizontalScrollbarVisible := false
         this.verticalScrollbarVisible := false
-        ShowApplicationWindow(this.gui, "w620 h320")
-        ; 先让窗口和日志正文进入屏幕，下一次消息循环再逐行测量滚动范围。
-        SetTimer(this.initialLayoutTimer, -1)
-        SetTimer(this.refreshTimer, 500)
-        } catch as openErr {
-            this.Close()
-            throw openErr
-        }
     }
 
     OnResize(GuiObj, MinMax, Width, Height) {
         if (MinMax == -1 || !this.textEdit)
             return
-        Width := Max(420, Width)
-        Height := Max(240, Height)
-        this.textEdit.Move(10, 10, Width - 20, Height - 60)
+        margin := UiScaleService.Scale(10)
+        buttonWidth := UiScaleService.Scale(120)
+        buttonHeight := UiScaleService.Scale(30)
+        Width := Max(UiScaleService.Scale(420), Width)
+        Height := Max(UiScaleService.Scale(240), Height)
+        this.textEdit.Move(margin, margin, Width - margin * 2,
+            Height - UiScaleService.Scale(60))
         if this.exportButton
-            this.exportButton.Move((Width - 120) // 2, Height - 40, 120, 30)
+            this.exportButton.Move((Width - buttonWidth) // 2,
+                Height - UiScaleService.Scale(40), buttonWidth, buttonHeight)
         this.UpdateScrollBars()
         this.HideCaret()
     }
@@ -220,7 +266,18 @@ class LogWindow extends ManagedWindow {
     Close(*) {
         try SetTimer(this.refreshTimer, 0)
         try SetTimer(this.initialLayoutTimer, 0)
-        this.DestroyGui()
+        if this.warmKeepAlive {
+            this.owner := ""
+            this.HideWarmGui()
+            return
+        }
+        this.Shutdown()
+    }
+
+    Shutdown(*) {
+        try SetTimer(this.refreshTimer, 0)
+        try SetTimer(this.initialLayoutTimer, 0)
+        this.DestroyWarmGui()
         this.textEdit := ""
         this.exportButton := ""
         this.owner := ""

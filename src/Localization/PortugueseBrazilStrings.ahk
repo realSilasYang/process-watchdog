@@ -229,8 +229,8 @@ class PortugueseBrazilStrings {
             "⏳ 验证运行状态...",
                 "⏳ Verificando o status de execução...")
         catalog.Set(
-            "⏸️ 已暂停",
-                "⏸️ Pausado")
+            "⏸️ 已暂停守护",
+                "⏸️ Monitoramento pausado")
         catalog.Set(
             "⏸️ 暂停",
                 "⏸️ Pausar")
@@ -1638,6 +1638,11 @@ class PortugueseBrazilStrings {
             "Perguntar sobre a recuperacao a partir da parada numero:")
         catalog.Set("每次恢复前询问的起始停止次数必须为 1-9999。",
             "A contagem inicial de paradas para confirmar a recuperacao deve estar entre 1 e 9999.")
+        catalog.Set("七、日志与托盘", "7. Logs e bandeja do sistema")
+        catalog.Set("后台调度任务异常：{1}", "Erro em uma tarefa agendada em segundo plano: {1}")
+        catalog.Set("进程升级识别", "Identificação após atualização do processo")
+        catalog.Set("已识别同程序升级后的运行路径：{1} -> {2}",
+            "Caminho de execução atualizado detectado para o mesmo programa: {1} -> {2}")
         return catalog
     }
 }

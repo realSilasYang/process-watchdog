@@ -75,6 +75,11 @@ RunTargetFileInspectorTests() {
             && contentBefore.ContentHash
                 == "63C1DD951FFEDF6F7FD968AD4EFA39B8ED584F162F46E715114EE184F8DE9201",
             "SHA-256 内容身份计算错误")
+        cachedContentBefore := inspector.GetContentSignature(sameSizePath)
+        AssertTargetFileInspector(cachedContentBefore.Available
+            && cachedContentBefore.ContentHash == contentBefore.ContentHash
+            && TargetFileInspector.ContentHashCache.Count >= 1,
+            "重复读取未变更文件的 SHA-256 没有命中高精度指纹缓存")
         Sleep(20)
         sameSizeFile := FileOpen(sameSizePath, "w", "UTF-8-RAW")
         sameSizeFile.Write("BBBB")

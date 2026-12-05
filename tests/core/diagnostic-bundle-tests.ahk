@@ -87,6 +87,11 @@ RunDiagnosticBundleTests() {
         AssertDiagnosticBundle(FileGetSize(realArchive) > 100
             && signature == "PK",
             "系统压缩集成没有生成有效 ZIP 诊断包")
+        trailingSlashArchive := realService.Export(testRoot "\")
+        AssertDiagnosticBundle(trailingSlashArchive != realArchive
+            && !InStr(trailingSlashArchive, "\\")
+            && FileExist(trailingSlashArchive),
+            "末尾带反斜杠的输出目录没有规范化去重路径")
     } finally {
         try DirDelete(testRoot, true)
     }

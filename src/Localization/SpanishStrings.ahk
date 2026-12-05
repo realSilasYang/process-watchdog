@@ -229,8 +229,8 @@ class SpanishStrings {
             "⏳ 验证运行状态...",
                 "⏳ Verificando el estado de ejecución...")
         catalog.Set(
-            "⏸️ 已暂停",
-                "⏸️ En pausa")
+            "⏸️ 已暂停守护",
+                "⏸️ Supervisión en pausa")
         catalog.Set(
             "⏸️ 暂停",
                 "⏸️ Pausar")
@@ -1638,6 +1638,11 @@ class SpanishStrings {
             "Preguntar por la recuperacion a partir de la detencion numero:")
         catalog.Set("每次恢复前询问的起始停止次数必须为 1-9999。",
             "El numero inicial de detenciones para confirmar la recuperacion debe estar entre 1 y 9999.")
+        catalog.Set("七、日志与托盘", "7. Registros y bandeja del sistema")
+        catalog.Set("后台调度任务异常：{1}", "Error en una tarea programada en segundo plano: {1}")
+        catalog.Set("进程升级识别", "Identificación tras actualización del proceso")
+        catalog.Set("已识别同程序升级后的运行路径：{1} -> {2}",
+            "Se detectó la ruta de ejecución actualizada del mismo programa: {1} -> {2}")
         return catalog
     }
 }

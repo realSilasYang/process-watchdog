@@ -28,6 +28,18 @@ class LocalizationService {
         return this.Language
     }
 
+    static Prewarm() {
+        ; 启动阶段提前完成系统字体枚举、语言目录装载与默认字族解析，避免点开设置时现场查询。
+        language := this.GetLanguage()
+        this.GetCatalog(language)
+        this.GetEnglishCatalog()
+        this.GetInstalledUiFontNames()
+        this.GetLanguageDefaultUiFontName(language)
+        this.GetLanguageSystemUiFontName(language)
+        this.GetUiFontName()
+        return true
+    }
+
     static ReadConfiguredLanguage(configPath) {
         configured := "auto"
         try configured := IniRead(configPath, "Settings", "UiLanguage",

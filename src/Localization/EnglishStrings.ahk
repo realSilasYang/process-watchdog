@@ -229,8 +229,8 @@ class EnglishStrings {
             "⏳ 验证运行状态...",
                 "⏳ Verifying running state...")
         catalog.Set(
-            "⏸️ 已暂停",
-                "⏸️ Paused")
+            "⏸️ 已暂停守护",
+                "⏸️ Guarding paused")
         catalog.Set(
             "⏸️ 暂停",
                 "⏸️ Pause")
@@ -1794,6 +1794,11 @@ class EnglishStrings {
             "; UiScale: interface scale percentage, supported values are 80, 90, 100, 110, 125, 150, 175, and 200.")
         catalog.Set("AskBeforeRestartFromStopCount：旧版本兼容字段，仍读写并校验 1～9999；恢复询问现在按小助手启动后首次有效运行状态决定。",
             "AskBeforeRestartFromStopCount is retained for compatibility, validated and saved in the 1-9999 range; first-recovery prompting now follows the first valid target state observed after assistant startup.")
+        catalog.Set("七、日志与托盘", "7. Logs and System Tray")
+        catalog.Set("后台调度任务异常：{1}", "Background scheduling task error: {1}")
+        catalog.Set("进程升级识别", "Running-process upgrade match")
+        catalog.Set("已识别同程序升级后的运行路径：{1} -> {2}",
+            "Detected upgraded running path for the same program: {1} -> {2}")
         return catalog
     }
 }

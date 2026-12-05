@@ -229,8 +229,8 @@ class TraditionalHongKongStrings {
             "⏳ 验证运行状态...",
                 "⏳ 正在驗證執行狀態...")
         catalog.Set(
-            "⏸️ 已暂停",
-                "⏸️ 已暫停")
+            "⏸️ 已暂停守护",
+                "⏸️ 已暫停守護")
         catalog.Set(
             "⏸️ 暂停",
                 "⏸️ 暫停")
@@ -1718,6 +1718,11 @@ class TraditionalHongKongStrings {
             "停止後從第幾次開始詢問恢復：")
         catalog.Set("每次恢复前询问的起始停止次数必须为 1-9999。",
             "停止後詢問恢復的起始停止次數必須為 1-9999。")
+        catalog.Set("七、日志与托盘", "七、日誌與系統匣")
+        catalog.Set("后台调度任务异常：{1}", "背景排程工作異常：{1}")
+        catalog.Set("进程升级识别", "程序升級識別")
+        catalog.Set("已识别同程序升级后的运行路径：{1} -> {2}",
+            "已識別同一程式升級後的執行路徑：{1} -> {2}")
         return catalog
     }
 }

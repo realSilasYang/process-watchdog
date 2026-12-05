@@ -10,13 +10,49 @@ class HelpWindow extends ManagedWindow {
         this.textEdit := ""
     }
 
+    Prewarm() {
+        if this.IsOpen() || this.HasWarmGui(this.owner)
+            return true
+        if !IsObject(this.owner)
+            return false
+        if !this.CreateWarmOwnedGui(this.owner, "", Tr("使用说明"))
+            return false
+        try {
+            this.BuildWindowContents()
+            ShowApplicationWindow(this.gui, "Hide Center AutoSize")
+            this.ResetScrollPosition()
+            return true
+        } catch as prewarmErr {
+            this.Shutdown()
+            throw prewarmErr
+        }
+    }
+
     Show(*) {
         if this.ShowExisting()
             return
 
+        if this.HasWarmGui(this.owner) {
+            if !this.ActivateWarmOwnedGui(this.owner)
+                return
+            ShowApplicationWindow(this.gui, "Center AutoSize")
+            this.ResetScrollPosition()
+            return
+        }
+
         if !this.CreateOwnedGui(this.owner, "", Tr("使用说明"))
             return
         try {
+            this.BuildWindowContents()
+            ShowApplicationWindow(this.gui, "Center AutoSize")
+            this.ResetScrollPosition()
+        } catch as openErr {
+            this.Shutdown()
+            throw openErr
+        }
+    }
+
+    BuildWindowContents() {
         this.gui.OnEvent("Escape", ObjBindMethod(this, "Close"))
         this.gui.OnEvent("Close", ObjBindMethod(this, "Close"))
         InitializeApplicationWindow(this.gui, "s11")
@@ -31,16 +67,16 @@ class HelpWindow extends ManagedWindow {
         SetDarkControl(this.textEdit.Hwnd)
         RegisterTextInputControl(this.textEdit, true, true)
         this.textEdit.OnEvent("Focus", ObjBindMethod(this, "HideCaret"))
-        ShowApplicationWindow(this.gui, "AutoSize")
+    }
+
+    ResetScrollPosition() {
+        if !this.textEdit
+            return
         SendMessage(Win32.EM_SETSEL, 0, 0, this.textEdit.Hwnd)
         SendMessage(0x00B7, 0, 0, this.textEdit.Hwnd) ; EM_SCROLLCARET：确保帮助内容从首行开始显示。
         lineCount := SendMessage(0x00BA, 0, 0, this.textEdit.Hwnd)
         if (lineCount <= 23)
             DllCall("ShowScrollBar", "Ptr", this.textEdit.Hwnd, "Int", 1, "Int", 0)
-        } catch as openErr {
-            this.Close()
-            throw openErr
-        }
     }
 
     BuildText() {
@@ -114,7 +150,15 @@ class HelpWindow extends ManagedWindow {
     }
 
     Close(*) {
-        this.DestroyGui()
+        if this.warmKeepAlive {
+            this.HideWarmGui()
+            return
+        }
+        this.Shutdown()
+    }
+
+    Shutdown(*) {
+        this.DestroyWarmGui()
         this.textEdit := ""
     }
 }

@@ -73,7 +73,6 @@ class TextVisualAlignment {
             ; 不让罕见字符破坏其余可测量文字的布局。
             if codePoint > 0xFFFF
                 continue
-            glyphMetrics := Buffer(20, 0)
             result := DllCall("gdi32\GetGlyphOutlineW", "Ptr", hdc,
                 "UInt", codePoint, "UInt", Win32.GGO_METRICS,
                 "Ptr", glyphMetrics, "UInt", 0, "Ptr", 0,
@@ -198,6 +197,7 @@ class TextVisualAlignment {
                         continue
                     minimumY := Min(minimumY, y)
                     maximumY := Max(maximumY, y)
+                    break
                 }
             }
             if maximumY < minimumY
@@ -1408,6 +1408,60 @@ RegisterTextInputDecoration(backgroundControl, inputControl) {
     return TextInputDecorationRouter.Attach(backgroundHwnd, textEditHwnd)
 }
 
+ResetWindowButtonInteractions(guiHwnd) {
+    ; 热驻留窗口隐藏时只复位按钮按下、悬浮与抬起反馈色，保留子类化与注册表以供瞬时重显。
+    if !guiHwnd || !IsSet(App) || !IsObject(App.uiInteractions)
+        return false
+    interactions := App.uiInteractions
+    for controlHwnd, state in interactions.Buttons {
+        if !DllCall("user32\IsWindow", "Ptr", controlHwnd, "Int")
+            continue
+        if controlHwnd != guiHwnd
+            && DllCall("user32\GetAncestor", "Ptr", controlHwnd, "UInt", 2,
+                "Ptr") != guiHwnd
+            continue
+        if interactions.PressedButton == controlHwnd
+            CancelButtonPress()
+        CancelButtonReleaseReset(controlHwnd)
+        interactions.ClearHoveredButton(controlHwnd)
+        if !(state.HasOwnProp("cursorOnly") && state.cursorOnly)
+            && state.HasOwnProp("normal")
+            state.current := state.normal
+    }
+    return true
+}
+
+PrewarmButtonLucideIcons(referenceHwnd := 0) {
+    ; 启动阶段预先启动 GDI+ 并按当前缩放与 DPI 栅格化全部 Lucide 图标。
+    RoundedButtonRenderer.EnsureStarted()
+    if !IsSet(App) || !IsObject(App) || !App.HasOwnProp("svgRenderer")
+        || !IsObject(App.svgRenderer)
+        return 0
+    dpi := 96
+    if referenceHwnd && DllCall("user32\IsWindow", "Ptr", referenceHwnd, "Int") {
+        queriedDpi := DllCall("user32\GetDpiForWindow", "Ptr", referenceHwnd,
+            "UInt")
+        if queriedDpi
+            dpi := queriedDpi
+    }
+    seenSizes := Map()
+    renderSizes := []
+    for baseDip in [14, 15, 16, 17, 18, 22, 24] {
+        scaledDip := UiScaleService.Scale(baseDip)
+        targetPixels := Max(1, Round(scaledDip * dpi / 96))
+        renderSize := Max(64, Min(512, targetPixels * 4))
+        if !seenSizes.Has(renderSize) {
+            seenSizes[renderSize] := true
+            renderSizes.Push(renderSize)
+        }
+    }
+    count := App.svgRenderer.PreloadDirectory(
+        GetApplicationAssetPath("ui-icons\lucide"), dpi, renderSizes)
+    count += App.svgRenderer.PreloadDirectory(
+        GetApplicationAssetPath("ui-icons"), dpi, renderSizes)
+    return count
+}
+
 UnregisterGuiControls(guiHwnd) {
     if !guiHwnd
         return
@@ -1517,17 +1571,20 @@ TintButtonIconSnapshot(snapshot, color) {
     green := (colorValue >> 8) & 0xFF
     blue := colorValue & 0xFF
     pixels := Buffer(snapshot.Width * snapshot.Height * 4, 0)
+    srcPtr := snapshot.Pixels.Ptr
+    dstPtr := pixels.Ptr
     Loop snapshot.Width * snapshot.Height {
         offset := (A_Index - 1) * 4
-        alpha := NumGet(snapshot.Pixels, offset + 3, "UChar")
+        alpha := NumGet(srcPtr, offset + 3, "UChar")
         if !alpha
             continue
         ; SvgRenderLibrary 返回预乘 BGRA；着色后仍保持预乘格式，供 GDI+
         ; 直接以 SourceOver 合成到圆角按钮表面。
-        NumPut("UChar", Round(blue * alpha / 255), pixels, offset)
-        NumPut("UChar", Round(green * alpha / 255), pixels, offset + 1)
-        NumPut("UChar", Round(red * alpha / 255), pixels, offset + 2)
-        NumPut("UChar", alpha, pixels, offset + 3)
+        premulBlue := (blue * alpha + 127) // 255
+        premulGreen := (green * alpha + 127) // 255
+        premulRed := (red * alpha + 127) // 255
+        NumPut("UInt", premulBlue | (premulGreen << 8)
+            | (premulRed << 16) | (alpha << 24), dstPtr, offset)
     }
     return {Width: snapshot.Width, Height: snapshot.Height, Pixels: pixels}
 }
@@ -1700,7 +1757,7 @@ TextInputDecorationSubclassProc(hWnd, message, wParam, lParam,
         "UInt", message, "UPtr", wParam, "Ptr", lParam, "Ptr")
 }
 
-EnableRoundedButtonRendering(ctrl) {
+EnableRoundedButtonRendering(ctrl, attachInputRouter := true) {
     try hWnd := ctrl.Hwnd
     catch
         return false
@@ -1718,25 +1775,29 @@ EnableRoundedButtonRendering(ctrl) {
     } else {
         return false
     }
-    if !RoundedButtonInputRouter.Attach(hWnd)
+    if attachInputRouter && !RoundedButtonInputRouter.Attach(hWnd)
         return false
     if (ownerDrawStyle != style) {
         DllCall("kernel32\SetLastError", "UInt", 0)
         previousStyle := DllCall("user32\SetWindowLongW", "Ptr", hWnd,
             "Int", -16, "Int", ownerDrawStyle, "Int")
         if (!previousStyle && A_LastError) {
-            RoundedButtonInputRouter.Detach(hWnd)
+            if attachInputRouter
+                RoundedButtonInputRouter.Detach(hWnd)
             return false
         }
-        DllCall("user32\SetWindowPos", "Ptr", hWnd, "Ptr", 0,
-            "Int", 0, "Int", 0, "Int", 0, "Int", 0,
-            "UInt", 0x0037, "Int") ; 通知边框样式变化，但不激活、移动、缩放或调整层级。
+        if DllCall("user32\IsWindowVisible", "Ptr", hWnd, "Int") {
+            DllCall("user32\SetWindowPos", "Ptr", hWnd, "Ptr", 0,
+                "Int", 0, "Int", 0, "Int", 0, "Int", 0,
+                "UInt", 0x0037, "Int") ; 仅对已可见控件同步通知边框样式变化。
+        }
     }
     return true
 }
 
 RedrawRoundedButton(hWnd) {
     if hWnd && DllCall("user32\IsWindow", "Ptr", hWnd, "Int")
+        && DllCall("user32\IsWindowVisible", "Ptr", hWnd, "Int")
         DllCall("user32\RedrawWindow", "Ptr", hWnd, "Ptr", 0, "Ptr", 0,
             "UInt", Win32.RDW_BUTTON_REFRESH, "Int")
 }
@@ -1822,7 +1883,8 @@ ShutdownRoundedButtonRenderer(*) {
 }
 
 RegisterHoverButton(ctrl, normalColor := "333333", hoverColor := "", pressedColor := "",
-    textColor := "", textAlign := "center", textInsetDip := 4) {
+    textColor := "", textAlign := "center", textInsetDip := 4,
+    interactive := true) {
     try hWnd := ctrl.Hwnd
     catch
         return
@@ -1830,9 +1892,12 @@ RegisterHoverButton(ctrl, normalColor := "333333", hoverColor := "", pressedColo
         return
     ; 所有可交互按钮统一使用当前语言的 Windows 系统 UI 字体粗体。只指定粗体
     ; 属性而不指定字号和颜色，保留各窗口为按钮设置的原始尺寸与文字颜色。
-    try ctrl.SetFont("norm bold", LocalizationService.GetLanguageSystemUiFontName())
-    ; Text 伪按钮补上 WS_TABSTOP，配合全局 Enter/Space 处理提供键盘操作。
-    try ctrl.Opt("+0x10000")
+    if interactive {
+        try ctrl.SetFont("norm bold",
+            LocalizationService.GetLanguageSystemUiFontName())
+        ; Text 伪按钮补上 WS_TABSTOP，配合全局 Enter/Space 处理提供键盘操作。
+        try ctrl.Opt("+0x10000")
+    }
     if textColor == "" {
         textColor := StrLower(normalColor)
                 == StrLower(UiThemeService.Color("Toolbar"))
@@ -1857,10 +1922,11 @@ RegisterHoverButton(ctrl, normalColor := "333333", hoverColor := "", pressedColo
     }
     if !App.uiInteractions.RegisterButton(hWnd, state)
         return
-    ; owner-draw 会改变原生 Static/Button 的可访问角色；保留动态文字名称，并补回
-    ; 标准按钮角色与默认操作，让 Narrator 等工具可发现且可解释此控件。
-    ControlAccessibilityService.RegisterButton(hWnd, Tr("按下"))
-    state.roundedOwnerDraw := EnableRoundedButtonRendering(ctrl)
+    ; owner-draw 会改变原生 Static/Button 的可访问角色；仅对真实交互按钮注册 MSAA 角色，
+    ; 纯装饰图标跳过跨进程辅助功能属性写入。
+    if interactive
+        ControlAccessibilityService.RegisterButton(hWnd, Tr("按下"))
+    state.roundedOwnerDraw := EnableRoundedButtonRendering(ctrl, interactive)
     if state.roundedOwnerDraw
         RedrawRoundedButton(hWnd)
 }
@@ -2159,6 +2225,33 @@ HandleRegisteredButtonClick(guiCtrlObj, eventArgs*) {
     state.clickCallback.Call(guiCtrlObj, eventArgs*)
 }
 
+class DeferredButtonClickDispatcher {
+    static MessageId := 0x8041
+    static Registered := false
+    static Queue := []
+
+    static Enqueue(hWnd, pendingClick) {
+        if !this.Registered {
+            OnMessage(this.MessageId, ObjBindMethod(this, "Flush"))
+            this.Registered := true
+        }
+        this.Queue.Push({Hwnd: hWnd, Click: pendingClick})
+        ; 通过线程消息投递立即跳出子类回调栈，避开 Win32 SetTimer 最低 10~15.6ms 粒度延迟。
+        if !DllCall("user32\PostMessageW", "Ptr", A_ScriptHwnd,
+                "UInt", this.MessageId, "UPtr", 0, "Ptr", 0, "Int") {
+            SetTimer(ObjBindMethod(this, "Flush"), -1)
+        }
+    }
+
+    static Flush(*) {
+        while this.Queue.Length {
+            entry := this.Queue.RemoveAt(1)
+            RunDeferredButtonClick(entry.Hwnd, entry.Click)
+        }
+        return 0
+    }
+}
+
 RunDeferredButtonClick(hWnd, pendingClick, *) {
     ReleaseButtonMouseCapture(hWnd)
     if !App.uiInteractions.HasButton(hWnd)
@@ -2430,7 +2523,7 @@ EndButtonPress() {
         ScheduleButtonReleaseReset(pressedHwnd)
         if pendingClick {
             state.suppressClickUntil := GetTickCount64() + 100
-            SetTimer(RunDeferredButtonClick.Bind(pressedHwnd, pendingClick), -1)
+            DeferredButtonClickDispatcher.Enqueue(pressedHwnd, pendingClick)
         } else {
             SetTimer(ReleaseButtonMouseCapture.Bind(pressedHwnd), -1)
         }
