@@ -5,6 +5,8 @@ class UiScaleService {
     static Factor := 1.0
     static Choices := [80, 90, 100, 110, 125, 150, 175, 200]
     static FontHandles := Map()
+    static FontOwners := Map()
+    static BaseFontHandles := Map()
     static AppliedWindows := Map()
     static ScaledControls := Map()
 
@@ -94,8 +96,8 @@ class UiScaleService {
             return false
         if !parentHwnd || !DllCall("user32\IsWindow", "Ptr", parentHwnd, "Int")
             return false
-        try controls := WinGetControlsHwnd("ahk_id " parentHwnd)
-        catch
+        controls := this.GetChildControlHwnds(parentHwnd)
+        if !controls.Length
             return false
         origin := Buffer(8, 0)
         if !DllCall("user32\ClientToScreen", "Ptr", parentHwnd,
@@ -103,10 +105,11 @@ class UiScaleService {
             return false
         originX := NumGet(origin, 0, "Int")
         originY := NumGet(origin, 4, "Int")
+        pendingMoves := []
+        rect := Buffer(16, 0)
         for childHwnd in controls {
             if this.ScaledControls.Has(childHwnd)
                 continue
-            rect := Buffer(16, 0)
             if !DllCall("user32\GetWindowRect", "Ptr", childHwnd,
                     "Ptr", rect, "Int")
                 continue
@@ -116,25 +119,66 @@ class UiScaleService {
                 - NumGet(rect, 0, "Int"))
             height := this.Scale(NumGet(rect, 12, "Int")
                 - NumGet(rect, 4, "Int"))
-            DllCall("user32\SetWindowPos", "Ptr", childHwnd, "Ptr", 0,
-                "Int", x, "Int", y, "Int", width, "Int", height,
-                "UInt", 0x0014, "Int")
-            this.ScaleControlFont(childHwnd)
-            this.ScaledControls[childHwnd] := true
+            this.ScaleControlFont(childHwnd, parentHwnd, false)
+            this.ScaledControls[childHwnd] := parentHwnd
+            pendingMoves.Push({
+                Hwnd: childHwnd,
+                DirectChild: DllCall("user32\GetParent", "Ptr", childHwnd,
+                    "Ptr") == parentHwnd,
+                X: x, Y: y, Width: width, Height: height
+            })
         }
-        DllCall("user32\RedrawWindow", "Ptr", parentHwnd, "Ptr", 0,
-            "Ptr", 0, "UInt", 0x0185, "Int")
+        if !pendingMoves.Length
+            return true
+        deferred := DllCall("user32\BeginDeferWindowPos", "Int",
+            pendingMoves.Length, "Ptr")
+        for item in pendingMoves {
+            if deferred && item.DirectChild {
+                deferred := DllCall("user32\DeferWindowPos", "Ptr", deferred,
+                    "Ptr", item.Hwnd, "Ptr", 0, "Int", item.X, "Int", item.Y,
+                    "Int", item.Width, "Int", item.Height,
+                    "UInt", 0x0014, "Ptr")
+            }
+        }
+        batchApplied := deferred
+            && DllCall("user32\EndDeferWindowPos", "Ptr", deferred, "Int") != 0
+        for item in pendingMoves {
+            if !batchApplied || !item.DirectChild {
+                DllCall("user32\SetWindowPos", "Ptr", item.Hwnd, "Ptr", 0,
+                    "Int", item.X, "Int", item.Y,
+                    "Int", item.Width, "Int", item.Height,
+                    "UInt", 0x0014, "Int")
+            }
+        }
+        if DllCall("user32\IsWindowVisible", "Ptr", parentHwnd, "Int") {
+            cloakState := 0
+            try DllCall("dwmapi\DwmGetWindowAttribute", "Ptr", parentHwnd,
+                "Int", 14, "UInt*", &cloakState, "Int", 4, "Int")
+            if cloakState
+                DllCall("user32\InvalidateRect", "Ptr", parentHwnd,
+                    "Ptr", 0, "Int", 1)
+            else
+                DllCall("user32\RedrawWindow", "Ptr", parentHwnd, "Ptr", 0,
+                    "Ptr", 0, "UInt", 0x0185, "Int")
+        }
         this.AppliedWindows[parentHwnd] := true
         return true
     }
 
-    static ScaleControlFont(hWnd) {
+    static ScaleControlFont(hWnd, ownerHwnd := 0, redrawFont := true) {
         oldHandle := this.FontHandles.Has(hWnd) ? this.FontHandles[hWnd] : 0
-        fontHandle := SendMessage(0x0031, 0, 0, hWnd)
-        if !fontHandle
+        currentFont := SendMessage(0x0031, 0, 0, hWnd)
+        if !currentFont
             return false
+        if oldHandle && currentFont == oldHandle
+            && this.BaseFontHandles.Has(hWnd)
+            sourceFont := this.BaseFontHandles[hWnd]
+        else {
+            sourceFont := currentFont
+            this.BaseFontHandles[hWnd] := currentFont
+        }
         logFont := Buffer(92, 0)
-        if !DllCall("gdi32\GetObjectW", "Ptr", fontHandle, "Int", 92,
+        if !DllCall("gdi32\GetObjectW", "Ptr", sourceFont, "Int", 92,
                 "Ptr", logFont)
             return false
         height := NumGet(logFont, 0, "Int")
@@ -146,34 +190,73 @@ class UiScaleService {
             "Ptr")
         if !scaledFont
             return false
+        if !ownerHwnd
+            ownerHwnd := DllCall("user32\GetAncestor", "Ptr", hWnd,
+                "UInt", 2, "Ptr")
         DllCall("user32\SendMessageW", "Ptr", hWnd, "UInt", 0x0030,
-            "Ptr", scaledFont, "Ptr", true, "Ptr") ; WM_SETFONT：通知控件刷新字体。
+            "Ptr", scaledFont, "Ptr", redrawFont ? 1 : 0,
+            "Ptr") ; WM_SETFONT：批量缩放时延后重绘，单控件切换时立即刷新。
         this.FontHandles[hWnd] := scaledFont
+        if ownerHwnd
+            this.FontOwners[hWnd] := ownerHwnd
         if oldHandle && oldHandle != scaledFont
             try DllCall("gdi32\DeleteObject", "Ptr", oldHandle)
         return true
     }
 
     static RescaleWindowFonts(guiObj) {
-        if !IsObject(guiObj) || this.Factor == 1
+        if !IsObject(guiObj)
             return false
-        try controls := WinGetControlsHwnd("ahk_id " guiObj.Hwnd)
+        try parentHwnd := guiObj.Hwnd
         catch
             return false
+        if !parentHwnd || !DllCall("user32\IsWindow", "Ptr", parentHwnd, "Int")
+            return false
+        if this.Factor == 1 {
+            for childHwnd in this.GetChildControlHwnds(parentHwnd) {
+                if !this.FontHandles.Has(childHwnd)
+                    continue
+                currentFont := SendMessage(0x0031, 0, 0, childHwnd)
+                if currentFont == this.FontHandles[childHwnd]
+                    && this.BaseFontHandles.Has(childHwnd) {
+                    baseFont := this.BaseFontHandles[childHwnd]
+                    if baseFont
+                        && DllCall("gdi32\GetObjectType", "Ptr", baseFont,
+                            "UInt") == 6 {
+                        DllCall("user32\SendMessageW", "Ptr", childHwnd,
+                            "UInt", 0x0030, "Ptr", baseFont, "Ptr", true,
+                            "Ptr")
+                    }
+                }
+            }
+            this.ReleaseWindow(parentHwnd)
+            return false
+        }
+        controls := this.GetChildControlHwnds(parentHwnd)
+        if !controls.Length
+            return false
         for childHwnd in controls
-            this.ScaleControlFont(childHwnd)
+            this.ScaleControlFont(childHwnd, parentHwnd)
         return true
     }
 
     static ForgetWindowControls(guiObj) {
         if !IsObject(guiObj)
             return false
-        try controls := WinGetControlsHwnd("ahk_id " guiObj.Hwnd)
+        try parentHwnd := guiObj.Hwnd
         catch
             return false
-        for childHwnd in controls
+        for childHwnd in this.GetChildControlHwnds(parentHwnd)
             if this.ScaledControls.Has(childHwnd)
                 this.ScaledControls.Delete(childHwnd)
+        staleControls := []
+        for childHwnd, ownerHwnd in this.ScaledControls {
+            if ownerHwnd == parentHwnd
+                || !DllCall("user32\IsWindow", "Ptr", childHwnd, "Int")
+                staleControls.Push(childHwnd)
+        }
+        for childHwnd in staleControls
+            this.ScaledControls.Delete(childHwnd)
         return true
     }
 
@@ -182,17 +265,48 @@ class UiScaleService {
             this.AppliedWindows.Delete(hWnd)
         handles := []
         for childHwnd, fontHandle in this.FontHandles {
-            rootHwnd := DllCall("user32\GetAncestor", "Ptr", childHwnd,
-                "UInt", 2, "Ptr")
-            if childHwnd == hWnd || rootHwnd == hWnd
-                handles.Push({Hwnd: childHwnd, Font: fontHandle})
+            ownerHwnd := this.FontOwners.Has(childHwnd)
+                ? this.FontOwners[childHwnd] : 0
+            isAlive := DllCall("user32\IsWindow", "Ptr", childHwnd, "Int")
+            rootHwnd := isAlive
+                ? DllCall("user32\GetAncestor", "Ptr", childHwnd,
+                    "UInt", 2, "Ptr") : 0
+            if childHwnd == hWnd || ownerHwnd == hWnd || rootHwnd == hWnd
+                || !isAlive
+                handles.Push({Hwnd: childHwnd, Font: fontHandle,
+                    IsAlive: isAlive})
         }
         for entry in handles {
             this.FontHandles.Delete(entry.Hwnd)
+            if this.FontOwners.Has(entry.Hwnd)
+                this.FontOwners.Delete(entry.Hwnd)
+            if this.BaseFontHandles.Has(entry.Hwnd)
+                this.BaseFontHandles.Delete(entry.Hwnd)
             if this.ScaledControls.Has(entry.Hwnd)
                 this.ScaledControls.Delete(entry.Hwnd)
-            try DllCall("gdi32\DeleteObject", "Ptr", entry.Font)
+            if !entry.IsAlive
+                || SendMessage(0x0031, 0, 0, entry.Hwnd) != entry.Font
+                try DllCall("gdi32\DeleteObject", "Ptr", entry.Font)
         }
+        staleControls := []
+        for childHwnd, ownerHwnd in this.ScaledControls {
+            if childHwnd == hWnd || ownerHwnd == hWnd
+                || !DllCall("user32\IsWindow", "Ptr", childHwnd, "Int")
+                staleControls.Push(childHwnd)
+        }
+        for childHwnd in staleControls
+            this.ScaledControls.Delete(childHwnd)
+    }
+
+    static GetChildControlHwnds(parentHwnd) {
+        if !parentHwnd || !DllCall("user32\IsWindow", "Ptr", parentHwnd, "Int")
+            return []
+        hiddenBefore := A_DetectHiddenWindows
+        DetectHiddenWindows(true)
+        try return WinGetControlsHwnd("ahk_id " parentHwnd)
+        catch
+            return []
+        finally DetectHiddenWindows(hiddenBefore)
     }
 }
 

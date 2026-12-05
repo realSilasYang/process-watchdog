@@ -15,10 +15,15 @@ class TargetSpecsService {
 
     Fingerprint(path, stateObj := "") {
         resolvedTarget := this.StateValue(stateObj, "ResolvedTarget", "")
+        activeExecutable := this.StateValue(stateObj,
+            "ActiveExecutablePath", "")
         entryExists := !InStr(path, "\") || !!FileExist(path)
         resolvedExists := resolvedTarget != "" && !!FileExist(resolvedTarget)
+        activeExists := activeExecutable != ""
+            && !!FileExist(activeExecutable)
         values := [path, entryExists ? "1" : "0", resolvedTarget,
             resolvedExists ? "1" : "0",
+            activeExecutable, activeExists ? "1" : "0",
             this.StateValue(stateObj, "WorkDir", ""),
             this.StateValue(stateObj, "Args", ""),
             this.StateValue(stateObj, "ShortcutArgs", ""),
@@ -32,9 +37,31 @@ class TargetSpecsService {
         return fingerprint
     }
 
+    ShouldUseActiveLaunchPath(configuredPath, entryExists, activePath) {
+        if activePath == ""
+            return false
+        if !entryExists
+            return true
+        SplitPath(configuredPath, , &configuredDir)
+        SplitPath(activePath, , &activeDir)
+        if configuredDir == "" || activeDir == ""
+            || StrLower(RTrim(configuredDir, "\"))
+                == StrLower(RTrim(activeDir, "\"))
+            return false
+        SplitPath(RTrim(activeDir, "\"), &activeLeaf)
+        return RegExMatch(activeLeaf,
+            "i)^(?:app[-_.]?|ver[-_.]?|v)?\d+(?:\.\d+)+[a-z0-9._-]*$") != 0
+            || RegExMatch(activeLeaf,
+                "i)^.+?[._ -]*v?\d+(?:\.\d+)+[a-z0-9._-]*$") != 0
+    }
+
     Build(path, stateObj := "") {
         resolvedTarget := this.StateValue(stateObj, "ResolvedTarget", "")
+        activeExecutable := this.NormalizeTargetPath.Call(
+            this.StateValue(stateObj, "ActiveExecutablePath", ""))
         entryExists := !InStr(path, "\") || !!FileExist(path)
+        activeExists := activeExecutable != ""
+            && !!FileExist(activeExecutable) && !DirExist(activeExecutable)
         shortcutInfo := ShortcutDescriptor(path)
         SplitPath(path, , , &extension)
         extension := StrLower(extension)
@@ -51,6 +78,7 @@ class TargetSpecsService {
         workingDirectory := this.StateValue(stateObj, "WorkDir", "")
         if (workingDirectory == "")
             workingDirectory := shortcutWorkingDirectory
+        runtimePath := this.StateValue(stateObj, "RuntimePath", "")
         options := {
             ResolvedTarget: resolvedTarget,
             EntryExists: entryExists,
@@ -61,7 +89,7 @@ class TargetSpecsService {
             WorkingDirectory: workingDirectory,
             ShortcutWorkingDirectory: shortcutWorkingDirectory,
             Environment: this.StateValue(stateObj, "EnvVars", ""),
-            RuntimePath: this.StateValue(stateObj, "RuntimePath", ""),
+            RuntimePath: runtimePath,
             RuntimeArguments: this.StateValue(stateObj, "RuntimeArgs", ""),
             RunAsAdmin: this.StateValue(stateObj, "RunAsAdmin", false),
             ShortcutReadable: shortcutInfo.Readable,
@@ -70,7 +98,33 @@ class TargetSpecsService {
                     shortcutInfo.TargetPath),
             OneShotHint: this.StateValue(stateObj, "OneShot", false)
         }
-        return TargetSpecFactory.Create(path, options)
+        specs := TargetSpecFactory.Create(path, options)
+        if (extension != "lnk" && InStr(path, "\") && activeExists
+            && runtimePath == "" && !specs.IsOneShot) {
+            useActiveLaunch := this.ShouldUseActiveLaunchPath(path,
+                entryExists, activeExecutable)
+            effectiveLaunchSpec := specs.Launch
+            if useActiveLaunch {
+                SplitPath(path, , &configuredDir)
+                SplitPath(activeExecutable, , &activeDir)
+                launchWorkDir := workingDirectory
+                if (launchWorkDir == "" || (configuredDir != ""
+                    && StrLower(RTrim(launchWorkDir, "\"))
+                        == StrLower(RTrim(configuredDir, "\")))) {
+                    launchWorkDir := activeDir
+                }
+                effectiveLaunchSpec := LaunchSpec(
+                    TargetSpecFactory.ResolveLaunchKind(activeExecutable),
+                    activeExecutable, options.Arguments, launchWorkDir,
+                    options.Environment, options.RunAsAdmin, true, false, "",
+                    options.RuntimePath, options.RuntimeArguments)
+            }
+            effectiveProbeSpec := TargetSpecFactory.CreatePathProbe(
+                activeExecutable, "已识别升级或转交后的常驻进程路径")
+            specs := TargetSpecs(specs.ConfiguredPath, effectiveLaunchSpec,
+                effectiveProbeSpec, specs.IsOneShot, activeExecutable)
+        }
+        return specs
     }
 
     Get(path, stateObj := "", forceRefresh := false) {

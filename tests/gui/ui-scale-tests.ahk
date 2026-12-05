@@ -84,6 +84,35 @@ RunUiScaleTests() {
         AssertUiScale(Abs(scaledFontHeight) >= Round(Abs(baseFontHeight) * 1.4),
             "UI scale font mismatch: base=" baseFontHeight
                 " scaled=" scaledFontHeight)
+        AssertUiScale(UiScaleService.RescaleWindowFonts(testGui)
+            && GetUiScaleFontHeight(control.Hwnd) == scaledFontHeight,
+            "重复执行窗口字体缩放导致字号被叠加放大")
+
+        UiScaleService.Configure(100)
+        UiScaleService.RescaleWindowFonts(testGui)
+        AssertUiScale(GetUiScaleFontHeight(control.Hwnd) == baseFontHeight
+            && !UiScaleService.FontHandles.Has(control.Hwnd),
+            "切回 100% 缩放后没有恢复基础字体并释放缩放字体句柄")
+
+        UiScaleService.Configure(150)
+        transientGui := Gui("+ToolWindow", "Transient scale release test")
+        transientGui.SetFont("s10", "Segoe UI")
+        transientCtrl := transientGui.Add("Text", "x10 y10 w60 h24", "Temp")
+        transientGui.Show("Hide w160 h90")
+        transientHwnd := transientGui.Hwnd
+        transientCtrlHwnd := transientCtrl.Hwnd
+        AssertUiScale(UiScaleService.ApplyWindow(transientGui)
+            && UiScaleService.FontHandles.Has(transientCtrlHwnd)
+            && UiScaleService.ScaledControls.Has(transientCtrlHwnd),
+            "临时缩放窗口没有登记缩放字体与控件记录")
+        ; 模拟托管窗口先 Destroy 再调用 ReleaseWindow 的真实释放顺序。
+        transientGui.Destroy()
+        UiScaleService.ReleaseWindow(transientHwnd)
+        AssertUiScale(!UiScaleService.FontHandles.Has(transientCtrlHwnd)
+            && !UiScaleService.FontOwners.Has(transientCtrlHwnd)
+            && !UiScaleService.BaseFontHandles.Has(transientCtrlHwnd)
+            && !UiScaleService.ScaledControls.Has(transientCtrlHwnd),
+            "窗口先销毁后释放时残留了缩放字体句柄或控件映射")
     } finally {
         UiScaleService.Configure(100)
         if IsObject(testGui) {

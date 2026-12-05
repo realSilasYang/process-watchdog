@@ -73,23 +73,60 @@ class TargetProbe {
                 ProcessObservationReason.SnapshotUnavailable)
         }
         wantedPath := this.Canonical(targetPath)
+        targetStem := ProcessSnapshotIndex.NormalizeExecutableFamilyStem(
+            wantedPath != "" ? wantedPath : targetPath)
+        allowFamilyFallback := this.IsFamilyFallbackAllowed(observationContext)
+        excludedPaths := this.ContextValue(observationContext,
+            "ExcludedPaths", "")
         SplitPath(targetPath, &targetName)
         targetName := StrLower(targetName)
+        SplitPath(wantedPath != "" ? wantedPath : targetPath, &wantedName)
+        wantedName := StrLower(wantedName)
         inaccessibleCandidate := false
         inaccessibleCandidates := []
         identityUnavailable := false
+        familyCandidates := Map()
+        familyCandidates.CaseSense := "Off"
         for processInfo in snapshotResult.Processes {
             pid := this.Value(processInfo, "pid", 0)
-            if !pid || !ProcessExist(pid)
+            if !pid || !ProcessExist(pid) || this.IsSessionZeroPid(pid)
+                continue
+            processName := StrLower(this.Value(processInfo, "name", ""))
+            exactNameMatch := processName == "" || targetName == ""
+                || processName == targetName
+                || (wantedName != "" && processName == wantedName)
+            familyNameMatch := allowFamilyFallback && targetStem != ""
+                && processName != ""
+                && ProcessSnapshotIndex.NormalizeExecutableFamilyStem(
+                    processName) == targetStem
+            if !exactNameMatch && !familyNameMatch
                 continue
             imagePath := this.ResolveImagePath(pid)
-            if (imagePath != "" && this.Canonical(imagePath) == wantedPath) {
-                return ProcessObservation.Running(pid,
-                    this.ResolveCreationIdentity(pid),
-                    snapshotResult.CapturedAtTicks, "process-image")
+            if (imagePath != "") {
+                canonicalImage := this.Canonical(imagePath)
+                if canonicalImage == wantedPath {
+                    return ProcessObservation.Running(pid,
+                        this.ResolveCreationIdentity(pid),
+                        snapshotResult.CapturedAtTicks, "process-image",
+                        imagePath)
+                }
+                if allowFamilyFallback && canonicalImage != ""
+                    && !(excludedPaths is Map
+                        && excludedPaths.Has(canonicalImage))
+                    && ProcessSnapshotIndex.IsRelatedApplicationExecutable(
+                        wantedPath, canonicalImage) {
+                    if !familyCandidates.Has(canonicalImage)
+                        familyCandidates[canonicalImage] := {
+                            pid: pid,
+                            exe: imagePath,
+                            identity: this.ResolveCreationIdentity(pid)
+                        }
+                }
+                continue
             }
-            if (imagePath == "" && targetName != ""
-                && StrLower(this.Value(processInfo, "name", "")) == targetName) {
+            if (exactNameMatch && imagePath == "" && targetName != ""
+                && (processName == targetName
+                    || (wantedName != "" && processName == wantedName))) {
                 liveStatus := this.ResolveCreationIdentity(pid) != "" ? 1 : -1
                 if liveStatus > 0
                     inaccessibleCandidates.Push(processInfo)
@@ -112,7 +149,7 @@ class TargetProbe {
             matchesPrior := priorPid && candidate.pid == priorPid
                 && priorIdentity != "" && identity != ""
                 && StrLower(identity) == StrLower(priorIdentity)
-            recentSeconds := Max(1, Integer(this.ContextValue(
+            recentSeconds := Max(0, Integer(this.ContextValue(
                 observationContext, "RecentStartSeconds", 0)))
             recentStart := recentSeconds > 0
                 && this.WasProcessStartedRecently(candidate, recentSeconds)
@@ -124,6 +161,21 @@ class TargetProbe {
                 return ProcessObservation.Running(candidate.pid, identity,
                     snapshotResult.CapturedAtTicks,
                     "process-image-inferred")
+        }
+        if allowFamilyFallback {
+            if familyCandidates.Count == 1 {
+                for _, matchedCandidate in familyCandidates {
+                    return ProcessObservation.Running(matchedCandidate.pid,
+                        matchedCandidate.identity,
+                        snapshotResult.CapturedAtTicks,
+                        "process-image-family", matchedCandidate.exe)
+                }
+            } else if familyCandidates.Count > 1 {
+                return ProcessObservation.Unknown(snapshotResult.CapturedAtTicks,
+                    "process-image-family",
+                    "存在多个同系候选进程路径，无法唯一确认",
+                    ProcessObservationReason.AmbiguousTarget)
+            }
         }
         ; 原生快照没有 WMI 的创建时间字段。必要时复用一份足够新的后台
         ; 快照，才能验证“近期启动”这项证据。
@@ -152,6 +204,23 @@ class TargetProbe {
             && fallbackContext.AllowInaccessibleImageFallback
     }
 
+    IsFamilyFallbackAllowed(fallbackContext) {
+        return IsObject(fallbackContext)
+            && fallbackContext.HasOwnProp("AllowFamilyFallback")
+            && fallbackContext.AllowFamilyFallback
+    }
+
+    IsSessionZeroPid(pid) {
+        sessionId := 0
+        try {
+            if DllCall("kernel32\ProcessIdToSessionId", "UInt",
+                Integer(pid), "UInt*", &sessionId, "Int")
+                return sessionId == 0
+        } catch {
+        }
+        return false
+    }
+
     WasProcessStartedRecently(processInfo, maximumAgeSeconds) {
         creation := this.Value(processInfo, "creation", "")
         creation := SubStr(String(creation), 1, 14)
@@ -170,7 +239,7 @@ class TargetProbe {
         if !RegExMatch(creation, "^\d{14}$")
             || !RegExMatch(minimumCreationTime, "^\d{14}$")
             return false
-        try return DateDiff(creation, minimumCreationTime, "Seconds") >= 0
+        try return DateDiff(creation, minimumCreationTime, "Seconds") >= -2
         catch
             return false
     }

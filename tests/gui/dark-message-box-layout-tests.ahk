@@ -179,17 +179,32 @@ InspectDarkMessageBox(dialogHwnd, message, mode) {
             "确认框按钮组没有水平居中于窗口：left=" confirmRect.Left
                 " right=" cancelRect.Right " client=" clientWidth)
     } else {
+        firstChoiceClientRect := GetDarkMessageControlRect(
+            controls["立即恢复"], dialogHwnd)
+        lastChoiceClientRect := GetDarkMessageControlRect(
+            controls["暂停守护"], dialogHwnd)
+        AssertDarkMessageBox(Abs(firstChoiceClientRect.Left
+                + lastChoiceClientRect.Right - clientWidth) <= 2,
+            "事件提醒按钮组没有水平居中于窗口：left="
+                firstChoiceClientRect.Left " right="
+                lastChoiceClientRect.Right " client=" clientWidth)
         firstChoiceRect := Buffer(16, 0)
         AssertDarkMessageBox(DllCall("user32\GetWindowRect",
             "Ptr", controls["立即恢复"], "Ptr", firstChoiceRect, "Int"),
             "无法读取立即恢复按钮屏幕位置")
         cursorPoint := Buffer(8, 0)
+        if !DllCall("user32\GetCursorPos", "Ptr", cursorPoint, "Int") {
+            ; 非交互桌面会话没有输入光标权限，此时仅验证按钮组几何布局。
+            FileAppend("DARK_MESSAGE_BOX_LAYOUT|STAGE|cursor-unavailable`n",
+                "*")
+            return
+        }
         cursorX := 0
         cursorY := 0
         cursorInsideButton := false
         Loop 40 {
-            AssertDarkMessageBox(DllCall("user32\GetCursorPos",
-                "Ptr", cursorPoint, "Int"), "无法读取系统鼠标位置")
+            if !DllCall("user32\GetCursorPos", "Ptr", cursorPoint, "Int")
+                break
             cursorX := NumGet(cursorPoint, 0, "Int")
             cursorY := NumGet(cursorPoint, 4, "Int")
             cursorInsideButton := cursorX >= NumGet(firstChoiceRect, 0, "Int")

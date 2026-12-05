@@ -283,19 +283,23 @@ class GuardRuntime {
                             "ShortcutPreflightChecked")
                             || !stateObj.ShortcutPreflightChecked
                         stateObj.ShortcutPreflightChecked := true
-                        if (this.Callbacks.HasOwnProp(
-                                "RefreshShortcutIdentity")
-                            && this.Callbacks.RefreshShortcutIdentity.Call(
-                                path, stateObj, forceShortcutRefresh)) {
+                        if this.InvokeRefreshShortcutIdentity(path, stateObj,
+                            forceShortcutRefresh) {
                             if this.Callbacks.HasOwnProp("SaveApps")
                                 this.Callbacks.SaveApps.Call()
                         }
                     }
                     hasLivePid := this.Callbacks.StateProcessIdentityIsValid
                         .Call(path, stateObj)
-                    if (InStr(path, "\") && !hasLivePid
-                        && !this.Callbacks.TargetReferenceExists.Call(path,
-                            stateObj)) {
+                    targetRefExists := !InStr(path, "\")
+                        || !this.Callbacks.HasOwnProp("TargetReferenceExists")
+                        || this.Callbacks.TargetReferenceExists.Call(path,
+                            stateObj)
+                    if (InStr(path, "\") && !hasLivePid && !targetRefExists
+                        && stateObj.MissingSinceTicks > 0
+                        && !stateObj.StopPromptPending
+                        && stateObj.Phase != GuardPhase.SuspectedStopped
+                        && stateObj.Phase != GuardPhase.Running) {
                         continue
                     }
                     if (InStr(path, "\") && !hasLivePid) {
@@ -321,6 +325,8 @@ class GuardRuntime {
                 this.Runtime.processSnapshots.Pump()
             }
             canValidateWithSnapshot := needSnapshot && snapshotReady
+            liveNativeFallbackIndex := ""
+            liveNativeFallbackBuilt := false
 
             for path in orderedPaths {
                 if !this.Runtime.appStates.Has(path)
@@ -398,12 +404,15 @@ class GuardRuntime {
                 if (StrLower(extension) == "lnk"
                     && (!stateObj.ResolvedTarget
                         || !FileExist(stateObj.ResolvedTarget))
-                    && this.Callbacks.RefreshShortcutIdentity.Call(path,
-                        stateObj)) {
-                    this.Callbacks.SaveApps.Call()
+                    && this.InvokeRefreshShortcutIdentity(path, stateObj,
+                        false, 2000)) {
+                    if this.Callbacks.HasOwnProp("SaveApps")
+                        this.Callbacks.SaveApps.Call()
+                    targetSubjectExists := !InStr(path, "\")
+                        || this.Callbacks.TargetSubjectExists.Call(path,
+                            stateObj)
                 }
-                if this.Callbacks.TargetSubjectExists.Call(path, stateObj) {
-                    targetSubjectExists := true
+                if targetSubjectExists {
                     this.ObserveAvailableRelocationTarget(path, stateObj)
                     stateObj.MissingSinceTicks := 0
                 }
@@ -417,6 +426,35 @@ class GuardRuntime {
                 if !this.IsSupervisorCurrent(path, stateObj,
                     observationGeneration)
                     continue
+                if (!hasLiveIdentity && targetObservation.IsStopped()
+                    && this.CachedSnapshotIndex is ProcessSnapshotIndex
+                    && this.CachedSnapshotIndex.CapturedAtTicks
+                        < loopStartedTicks) {
+                    if this.IsImagePathTarget(path, stateObj) {
+                        if !liveNativeFallbackBuilt {
+                            liveNativeFallbackBuilt := true
+                            liveNativeFallbackIndex :=
+                                this.BuildNativeFallbackSnapshotIndex(
+                                    orderedPaths)
+                        }
+                        if liveNativeFallbackIndex is ProcessSnapshotIndex {
+                            liveObservation := this.Callbacks.ObserveTarget
+                                .Call(path, liveNativeFallbackIndex)
+                            if !this.IsSupervisorCurrent(path, stateObj,
+                                observationGeneration)
+                                continue
+                            if !liveObservation.IsStopped() {
+                                targetObservation := liveObservation
+                                this.RequestFreshSnapshotIfSupported()
+                            }
+                        }
+                    } else if stateObj.StopPromptPending
+                        && loopStartedTicks
+                            - this.CachedSnapshotIndex.CapturedAtTicks
+                            >= this.GetCheckIntervalMs() {
+                        this.RequestFreshSnapshotIfSupported()
+                    }
+                }
                 if targetObservation.IsUnknown() {
                     if !targetSubjectExists
                         this.HandleMissingTarget(path, stateObj,
@@ -430,20 +468,30 @@ class GuardRuntime {
                 isRunning := targetObservation.IsRunning()
                     ? targetObservation.PID : 0
                 if isRunning {
-                    stateObj.StoppedEvidenceTicks := 0
-                    this.Callbacks.SetProcessIdentity.Call(stateObj,
-                        isRunning, targetObservation.CreationIdentity)
+                    this.ApplyRunningObservationIdentity(path, stateObj,
+                        targetObservation)
                 } else {
                     this.Callbacks.ClearProcessIdentity.Call(stateObj)
                 }
 
                 if (!isRunning && StrLower(extension) == "lnk"
-                    && this.Callbacks.RefreshShortcutIdentity.Call(path,
-                        stateObj)) {
-                    this.Callbacks.SaveApps.Call()
+                    && this.InvokeRefreshShortcutIdentity(path, stateObj,
+                        false, 2000)) {
+                    if this.Callbacks.HasOwnProp("SaveApps")
+                        this.Callbacks.SaveApps.Call()
+                    targetSubjectExists := !InStr(path, "\")
+                        || this.Callbacks.TargetSubjectExists.Call(path,
+                            stateObj)
+                    if targetSubjectExists {
+                        this.ObserveAvailableRelocationTarget(path, stateObj)
+                        stateObj.MissingSinceTicks := 0
+                    }
                     observationGeneration := stateObj.Generation
+                    activeSnapshot := liveNativeFallbackIndex
+                        is ProcessSnapshotIndex
+                        ? liveNativeFallbackIndex : this.CachedSnapshotIndex
                     targetObservation := this.Callbacks.ObserveTarget.Call(
-                        path, this.CachedSnapshotIndex)
+                        path, activeSnapshot)
                     if !this.IsSupervisorCurrent(path, stateObj,
                         observationGeneration)
                         continue
@@ -458,9 +506,10 @@ class GuardRuntime {
                     }
                     isRunning := targetObservation.IsRunning()
                         ? targetObservation.PID : 0
-                    if isRunning
-                        this.Callbacks.SetProcessIdentity.Call(stateObj,
-                            isRunning, targetObservation.CreationIdentity)
+                    if isRunning {
+                        this.ApplyRunningObservationIdentity(path, stateObj,
+                            targetObservation)
+                    }
                 }
 
                 ; 首次得到确定的运行/停止证据时锁定本次小助手生命周期的基线。
@@ -472,8 +521,6 @@ class GuardRuntime {
                     stateObj.CaptureStartupObservation(!!isRunning)
 
                 if isRunning {
-                    this.Callbacks.SetProcessIdentity.Call(stateObj,
-                        isRunning, targetObservation.CreationIdentity)
                     this.Callbacks.UpdateRunningState.Call(path, stateObj,
                         observationGeneration)
                     stateObj.FailCount := 0
@@ -490,9 +537,12 @@ class GuardRuntime {
                     continue
 
                 if (stateObj.Phase != GuardPhase.SuspectedStopped) {
-                    stateObj.StoppedEvidenceTicks := targetObservation
-                        .CapturedAtTicks ? targetObservation.CapturedAtTicks
-                        : nowTicks
+                    stoppedEvidenceTicks := targetObservation.CapturedAtTicks
+                        ? targetObservation.CapturedAtTicks : nowTicks
+                    stateObj.StoppedEvidenceTicks := stoppedEvidenceTicks
+                    stateObj.StoppedEvidenceCreationTime :=
+                        this.BuildStoppedBaselineTime(nowTicks,
+                            stoppedEvidenceTicks)
                     stateObj.TransitionTo(GuardPhase.SuspectedStopped)
                     this.UpdateState(path, stateObj,
                         this.Text("⚠️ 疑似停止"),
@@ -553,6 +603,14 @@ class GuardRuntime {
             && !stateObj.RelocationPending
     }
 
+    BuildStoppedBaselineTime(nowTicks, evidenceTicks) {
+        elapsedMs := evidenceTicks > 0 && nowTicks > evidenceTicks
+            ? nowTicks - evidenceTicks : 0
+        offsetSeconds := Ceil(elapsedMs / 1000) + 1
+        return FormatTime(DateAdd(A_Now, -offsetSeconds, "Seconds"),
+            "yyyyMMddHHmmss")
+    }
+
     ShouldPromptAfterConfirmedStop(stateObj) {
         try stopCount := Integer(stateObj.StopCountSinceGuardReset) + 1
         catch
@@ -600,10 +658,16 @@ class GuardRuntime {
     }
 
     BuildNativeFallbackSnapshotIndex(orderedPaths) {
-        if !IsObject(this.Runtime.processInspector)
+        if !this.Runtime.HasOwnProp("processInspector")
+            || !IsObject(this.Runtime.processInspector)
+            || !this.Callbacks.HasOwnProp("GetTargetSpecs")
+            || !IsObject(this.Callbacks.GetTargetSpecs) {
             return ""
+        }
         wantedNames := Map()
         wantedNames.CaseSense := "Off"
+        wantedStems := Map()
+        wantedStems.CaseSense := "Off"
         for path in orderedPaths {
             if !this.Runtime.appStates.Has(path)
                 continue
@@ -619,8 +683,13 @@ class GuardRuntime {
                 continue
             }
             SplitPath(fallbackSpecs.Probe.TargetPath, &targetName)
-            if targetName != ""
+            if targetName != "" {
                 wantedNames[targetName] := true
+                stem := ProcessSnapshotIndex.NormalizeExecutableFamilyStem(
+                    targetName)
+                if stem != ""
+                    wantedStems[stem] := true
+            }
         }
         if !wantedNames.Count
             return ""
@@ -638,10 +707,19 @@ class GuardRuntime {
             ? snapshotResult.CapturedAtTicks : this.Now()
         fallbackProcesses := []
         for processInfo in snapshotResult.Processes {
-            if !IsObject(processInfo) || !processInfo.HasOwnProp("name")
-                || !wantedNames.Has(processInfo.name) {
+            if !IsObject(processInfo) || !processInfo.HasOwnProp("name") {
                 continue
             }
+            exactWanted := wantedNames.Has(processInfo.name)
+            stemWanted := false
+            if !exactWanted && wantedStems.Count {
+                processStem := ProcessSnapshotIndex
+                    .NormalizeExecutableFamilyStem(processInfo.name)
+                stemWanted := processStem != ""
+                    && wantedStems.Has(processStem)
+            }
+            if !exactWanted && !stemWanted
+                continue
             copiedProcess := ProcessSnapshotIndex.CopyProcessInfo(processInfo)
             copiedProcess.exe := this.Runtime.processInspector.GetImagePath(
                 copiedProcess.pid)
@@ -650,9 +728,94 @@ class GuardRuntime {
             copiedProcess.observedTicks := capturedAtTicks
             fallbackProcesses.Push(copiedProcess)
         }
+        canonicalizeCallback := this.Callbacks.HasOwnProp("CanonicalizePath")
+            && IsObject(this.Callbacks.CanonicalizePath)
+            ? this.Callbacks.CanonicalizePath : ""
         return ProcessSnapshotIndex(fallbackProcesses, capturedAtTicks,
-            false, "", ObjBindMethod(this.Runtime.processInspector,
-                "GetCreationIdentity"))
+            false, canonicalizeCallback,
+            ObjBindMethod(this.Runtime.processInspector,
+                "GetCreationIdentity"),
+            ObjBindMethod(this.Runtime.processInspector, "GetImagePath"))
+    }
+
+    IsImagePathTarget(path, stateObj) {
+        if !this.Callbacks.HasOwnProp("GetTargetSpecs")
+            || !IsObject(this.Callbacks.GetTargetSpecs) {
+            SplitPath(path, , , &ext)
+            return RegExMatch(ext, "i)^(?:exe|com)$") != 0
+        }
+        try {
+            specs := this.Callbacks.GetTargetSpecs.Call(path, stateObj)
+            return IsObject(specs) && specs.HasOwnProp("Probe")
+                && specs.Probe.Kind == TargetProbeKind.ImagePath
+        } catch {
+            return false
+        }
+    }
+
+    GetCheckIntervalMs() {
+        if this.Runtime.HasOwnProp("checkInterval")
+            && this.Runtime.checkInterval > 0
+            return this.Runtime.checkInterval
+        return 2000
+    }
+
+    RequestFreshSnapshotIfSupported() {
+        if !this.Runtime.HasOwnProp("processSnapshots")
+            || !IsObject(this.Runtime.processSnapshots)
+            return 0
+        try {
+            if this.Runtime.processSnapshots.HasProp("RequestFresh")
+                return this.Runtime.processSnapshots.RequestFresh()
+        } catch {
+        }
+        return 0
+    }
+
+    InvokeRefreshShortcutIdentity(path, stateObj, force := false,
+        minIntervalMs := 0) {
+        if !this.Callbacks.HasOwnProp("RefreshShortcutIdentity")
+            || !IsObject(this.Callbacks.RefreshShortcutIdentity)
+            return false
+        refreshCallback := this.Callbacks.RefreshShortcutIdentity
+        if minIntervalMs > 0 && refreshCallback.HasProp("MaxParams")
+            && (refreshCallback.IsVariadic
+                || refreshCallback.MaxParams >= 4) {
+            return refreshCallback.Call(path, stateObj, force, minIntervalMs)
+        }
+        if refreshCallback.HasProp("MaxParams")
+            && (refreshCallback.IsVariadic
+                || refreshCallback.MaxParams >= 3) {
+            return refreshCallback.Call(path, stateObj, force)
+        }
+        return refreshCallback.Call(path, stateObj)
+    }
+
+    ApplyRunningObservationIdentity(path, stateObj, observation) {
+        observedImagePath := IsObject(observation)
+            && observation.HasOwnProp("ImagePath")
+            ? observation.ImagePath : ""
+        if observedImagePath != ""
+            && this.Callbacks.HasOwnProp("AdoptObservedTarget")
+            && IsObject(this.Callbacks.AdoptObservedTarget) {
+            try this.Callbacks.AdoptObservedTarget.Call(path, stateObj,
+                observedImagePath)
+        }
+        stateObj.MissingSinceTicks := 0
+        stateObj.StoppedEvidenceTicks := 0
+        stateObj.StoppedEvidenceCreationTime := ""
+        if !this.Callbacks.HasOwnProp("SetProcessIdentity")
+            || !IsObject(this.Callbacks.SetProcessIdentity)
+            return
+        setCallback := this.Callbacks.SetProcessIdentity
+        if setCallback.HasProp("MaxParams")
+            && (setCallback.IsVariadic || setCallback.MaxParams >= 4) {
+            setCallback.Call(stateObj, observation.PID,
+                observation.CreationIdentity, observedImagePath)
+        } else {
+            setCallback.Call(stateObj, observation.PID,
+                observation.CreationIdentity)
+        }
     }
 
     RecoverOrphanedPending(path, stateObj) {
@@ -730,6 +893,16 @@ class GuardRuntime {
         stateObj.ClearSnapshotCoordination()
         stateObj.UncertainObservationCount := Min(
             stateObj.UncertainObservationCount + 1, 2)
+        ; 恢复询问弹窗开启期间收到未知观测时，不能清掉挂起标记导致分裂状态，
+        ; 立即请求一份新后台快照以便尽快确认外部重启证据。
+        if stateObj.HasOwnProp("StopPromptPending")
+            && stateObj.StopPromptPending {
+            stateObj.Pending := true
+            stateObj.TargetStartTicks := 0
+            this.RequestFreshSnapshotIfSupported()
+            this.LogUncertainObservation(path, observation)
+            return false
+        }
         stateObj.Pending := false
         stateObj.TargetStartTicks := 0
         this.UpdateState(path, stateObj,
@@ -793,13 +966,14 @@ class GuardRuntime {
         switch source {
             case "process-command":
                 return this.Text("命令行探测")
-            case "process-image":
+            case "process-image", "process-image-native",
+                "process-image-family":
                 return this.Text("进程路径探测")
             case "process-working-directory":
                 return this.Text("工作目录探测")
             case "process-snapshot":
                 return this.Text("后台进程快照")
-            case "process-name":
+            case "process-name", "process-image-inferred":
                 return this.Text("进程名探测")
             case "autohotkey-window":
                 return this.Text("AutoHotkey 窗口探测")
@@ -938,9 +1112,9 @@ class GuardRuntime {
         if InStr(path, "\") {
             SplitPath(path, , , &restartExtension)
             if (StrLower(restartExtension) == "lnk"
-                && this.Callbacks.RefreshShortcutIdentity.Call(path,
-                    stateObj, true)) {
-                this.Callbacks.SaveApps.Call()
+                && this.InvokeRefreshShortcutIdentity(path, stateObj, true)) {
+                if this.Callbacks.HasOwnProp("SaveApps")
+                    this.Callbacks.SaveApps.Call()
             }
             existingObservation := this.Callbacks.ObserveTarget.Call(path,
                 snapshotIndex, snapshotIndex is ProcessSnapshotIndex
@@ -949,10 +1123,8 @@ class GuardRuntime {
                 operationGeneration)
                 return
             if existingObservation.IsRunning() {
-                stateObj.StoppedEvidenceTicks := 0
-                this.Callbacks.SetProcessIdentity.Call(stateObj,
-                    existingObservation.PID,
-                    existingObservation.CreationIdentity)
+                this.ApplyRunningObservationIdentity(path, stateObj,
+                    existingObservation)
                 this.Log(this.Text("进程仍在运行，忽略重复启动：{1}", path))
                 stateObj.Pending := false
                 stateObj.TargetStartTicks := 0
@@ -1015,6 +1187,9 @@ class GuardRuntime {
             if !this.CanOperationContinue(path, stateObj,
                 operationGeneration)
                 return
+            if stateObj.StoppedEvidenceCreationTime == ""
+                stateObj.StoppedEvidenceCreationTime :=
+                    this.BuildStoppedBaselineTime(this.Now(), this.Now())
             outputLogPath := launchPlan.Kind == TargetLaunchKind.Batch
                 ? this.Callbacks.GetLogFilePath.Call(path) : ""
             launchResult := this.Runtime.targetLauncher.Launch(launchPlan,
@@ -1166,12 +1341,10 @@ class GuardRuntime {
         if !this.IsSupervisorCurrent(path, stateObj, operationGeneration)
             return
         if verificationObservation.IsRunning() {
-            stateObj.StoppedEvidenceTicks := 0
             stateObj.ClearSnapshotCoordination()
             stateObj.UncertainObservationCount := 0
-            this.Callbacks.SetProcessIdentity.Call(stateObj,
-                verificationObservation.PID,
-                verificationObservation.CreationIdentity)
+            this.ApplyRunningObservationIdentity(path, stateObj,
+                verificationObservation)
             this.Callbacks.UpdateRunningState.Call(path, stateObj,
                 operationGeneration)
             stateObj.FailCount := 0

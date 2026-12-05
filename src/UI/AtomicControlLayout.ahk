@@ -65,15 +65,22 @@ class AtomicControlLayoutEraseGuard {
 
     static WindowProc(hwnd, message, wParam, lParam, subclassId,
         referenceData) {
-        if message == 0x0082 {
-            if this.AttachedHwnds.Has(hwnd)
-                this.AttachedHwnds.Delete(hwnd)
-            if this.ActiveHwndCounts.Has(hwnd)
-                this.ActiveHwndCounts.Delete(hwnd)
-        }
-        if message == 0x0014 && this.ActiveHwndCounts.Has(hwnd) {
-            this.BlockedEraseCount++
-            return 1
+        try {
+            if message == 0x0082 {
+                if this.AttachedHwnds.Has(hwnd)
+                    this.AttachedHwnds.Delete(hwnd)
+                if this.ActiveHwndCounts.Has(hwnd)
+                    this.ActiveHwndCounts.Delete(hwnd)
+                if this.CallbackPointer
+                    DllCall("comctl32\RemoveWindowSubclass", "Ptr", hwnd,
+                        "Ptr", this.CallbackPointer, "UPtr", this.SubclassId,
+                        "Int")
+            } else if message == 0x0014 && this.ActiveHwndCounts.Has(hwnd) {
+                this.BlockedEraseCount++
+                return 1
+            }
+        } catch {
+            ; 原生子类回调边界不得向系统传播 AHK 异常。
         }
         return DllCall("comctl32\DefSubclassProc", "Ptr", hwnd,
             "UInt", message, "UPtr", wParam, "Ptr", lParam, "Ptr")
@@ -247,13 +254,23 @@ class AtomicControlLayout {
     }
 
     static TryApplyDeferred(entries) {
+        hwndItems := []
+        for item in entries {
+            try childHwnd := item.Control.Hwnd
+            catch
+                return false
+            if !childHwnd
+                return false
+            hwndItems.Push({Hwnd: childHwnd, X: item.X, Y: item.Y,
+                Width: item.Width, Height: item.Height})
+        }
         deferred := DllCall("user32\BeginDeferWindowPos", "Int",
-            entries.Length, "Ptr")
+            hwndItems.Length, "Ptr")
         if !deferred
             return false
-        for item in entries {
+        for item in hwndItems {
             deferred := DllCall("user32\DeferWindowPos", "Ptr", deferred,
-                "Ptr", item.Control.Hwnd, "Ptr", 0,
+                "Ptr", item.Hwnd, "Ptr", 0,
                 "Int", item.X, "Int", item.Y,
                 "Int", item.Width, "Int", item.Height,
                 "UInt", this.SwpFlags, "Ptr")

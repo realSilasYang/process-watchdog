@@ -13,7 +13,7 @@
 
 ;@Ahk2Exe-SetName 进程守护小助手
 ;@Ahk2Exe-SetDescription 进程、脚本和快捷方式守护工具
-;@Ahk2Exe-SetVersion 2.1.7.0
+;@Ahk2Exe-SetVersion 2.1.8.0
 ;@Ahk2Exe-SetCopyright Copyright (c) 2026 进程守护小助手 contributors
 ;@Ahk2Exe-SetMainIcon assets\app\watchdog.ico
 
@@ -21,6 +21,7 @@
 #SingleInstance Off
 #MaxThreads 255 ; 批量停止会并发等待退出，默认 10 会让尾部对象串行压栈
 #Warn All, StdOut ; 严格警告写入诊断输出，避免后台启动被不可见对话框阻塞
+SetWinDelay(-1), SetControlDelay(-1) ; 禁用窗口与控件操作的默认毫秒等待，消除弹窗与焦点切换延迟
 
 #Include src\Platform\Win32.ahk
 #Include src\Localization\EnglishStrings.ahk
@@ -115,30 +116,33 @@
 ; 业务运行态只有一个稳定根对象；函数只修改实例属性，不再重新绑定全局变量。
 LocalizationService.Configure(LocalizationService.ReadConfiguredLanguage(
     A_ScriptDir "\watchdog.ini"))
-LocalizationService.ConfigureUiFont(LocalizationService.ReadConfiguredUiFont(
-    A_ScriptDir "\watchdog.ini"))
-UiThemeService.Configure(UiThemeService.ReadConfiguredTheme(
-    A_ScriptDir "\watchdog.ini"))
-UiScaleService.Configure(UiScaleService.ReadConfiguredScale(
-    A_ScriptDir "\watchdog.ini"))
+if !IsHeadlessWorkerLaunch() {
+    LocalizationService.ConfigureUiFont(LocalizationService.ReadConfiguredUiFont(
+        A_ScriptDir "\watchdog.ini"))
+    UiThemeService.Configure(UiThemeService.ReadConfiguredTheme(
+        A_ScriptDir "\watchdog.ini"))
+    UiScaleService.Configure(UiScaleService.ReadConfiguredScale(
+        A_ScriptDir "\watchdog.ini"))
+}
 global App := ApplicationState()
-
-; 按钮绘制与鼠标分发必须早于权限提示框安装，确保启动失败界面同样可操作。
-OnMessage(Win32.WM_MEASUREITEM, OnMeasureApplicationControl)
-OnMessage(Win32.WM_DRAWITEM, OnDrawApplicationControl)
-OnMessage(Win32.WM_SETFOCUS, OnRoundedButtonFocusChanged)
-OnMessage(Win32.WM_KILLFOCUS, OnRoundedButtonFocusChanged)
-OnMessage(Win32.WM_ACTIVATE, OnApplicationWindowActivated)
-OnMessage(Win32.WM_SETCURSOR, OnSetCursor)
-OnMessage(Win32.WM_LBUTTONDOWN, OnGlobalPointerDown)
-OnMessage(Win32.WM_LBUTTONUP, OnGlobalPointerUp)
-OnMessage(Win32.WM_NCLBUTTONDOWN, OnGlobalPointerDown)
-OnMessage(Win32.WM_CANCELMODE, OnButtonPressCancelled)
-OnMessage(Win32.WM_CAPTURECHANGED, OnButtonCaptureChanged)
-OnMessage(Win32.WM_MOUSEMOVE, OnMouseMove_Tooltip)
-OnMessage(Win32.WM_MOUSELEAVE, OnMouseLeave_Hover)
-OnMessage(Win32.WM_SETTINGCHANGE, OnSystemSettingChange)
-OnMessage(Win32.AHK_NOTIFYICON, OnTrayNotification)
+if !IsHeadlessWorkerLaunch() {
+    ; 按钮绘制与鼠标分发必须早于权限提示框安装，确保启动失败界面同样可操作。
+    OnMessage(Win32.WM_MEASUREITEM, OnMeasureApplicationControl)
+    OnMessage(Win32.WM_DRAWITEM, OnDrawApplicationControl)
+    OnMessage(Win32.WM_SETFOCUS, OnRoundedButtonFocusChanged)
+    OnMessage(Win32.WM_KILLFOCUS, OnRoundedButtonFocusChanged)
+    OnMessage(Win32.WM_ACTIVATE, OnApplicationWindowActivated)
+    OnMessage(Win32.WM_SETCURSOR, OnSetCursor)
+    OnMessage(Win32.WM_LBUTTONDOWN, OnGlobalPointerDown)
+    OnMessage(Win32.WM_LBUTTONUP, OnGlobalPointerUp)
+    OnMessage(Win32.WM_NCLBUTTONDOWN, OnGlobalPointerDown)
+    OnMessage(Win32.WM_CANCELMODE, OnButtonPressCancelled)
+    OnMessage(Win32.WM_CAPTURECHANGED, OnButtonCaptureChanged)
+    OnMessage(Win32.WM_MOUSEMOVE, OnMouseMove_Tooltip)
+    OnMessage(Win32.WM_MOUSELEAVE, OnMouseLeave_Hover)
+    OnMessage(Win32.WM_SETTINGCHANGE, OnSystemSettingChange)
+    OnMessage(Win32.AHK_NOTIFYICON, OnTrayNotification)
+}
 OnExit(ShutdownApplication)
 
 if ProcessWorkerCommandClient()
@@ -249,7 +253,7 @@ HideManagedWindowTransientWindows(*) {
 
 ; 先配置托管窗口生命周期，再公开模块注册表，避免消息回调命中尚未配置的窗口对象。
 ManagedWindow.ConfigureLifecycle(ManagedWindowLifecycle({
-    RestoreInteractions: RestoreHoveredButton,
+    RestoreInteractions: RestoreHoveredButton, ResetInteractions: ResetWindowButtonInteractions,
     HideTransientWindows: HideManagedWindowTransientWindows,
     UnregisterControls: UnregisterGuiControls,
     ReleaseIcons: ReleaseWindowIcons,
@@ -524,57 +528,49 @@ Main.lv.OnNotify(-109, LV_ItemDrag)
 LV_ItemDrag(ctrl, lParam) {
     Main.listDragActive := true
     StopMainListSmoothScroll(true)
-    ; 循环等待释放鼠标左键，期间向 ListView 发送 LVM_SETINSERTMARK 消息绘制插入目标的辅助线
+    pt := Buffer(8, 0)
+    hitInfo := Buffer(24, 0)
+    insertMark := Buffer(16, 0)
+    NumPut("UInt", 16, insertMark, 0)
+    lastMarkRow := -2
+    cursorValid := false
+    ; 循环等待释放鼠标左键，期间仅在目标行变化时发送 LVM_SETINSERTMARK 更新辅助线。
     try {
         Loop {
             if !GetKeyState("LButton", "P")
+                || !DllCall("user32\GetCursorPos", "Ptr", pt, "Int")
                 break
-
-            pt := Buffer(8)
-            DllCall("user32\GetCursorPos", "Ptr", pt)
+            cursorValid := true
             DllCall("user32\ScreenToClient", "Ptr", ctrl.Hwnd, "Ptr", pt)
-
-            hitInfo := Buffer(24, 0)
             NumPut("Int", NumGet(pt, 0, "Int"), hitInfo, 0)
             NumPut("Int", NumGet(pt, 4, "Int"), hitInfo, 4)
-            targetRow := SendMessage(0x1012, 0, hitInfo.Ptr,
-                ctrl.Hwnd) ; LVM_HITTEST：按客户区坐标定位列表行。
-
-            insertMark := Buffer(16, 0)
-            NumPut("UInt", 16, insertMark, 0)
-            if (targetRow >= 0) {
+            targetRow := SendMessage(0x1012, 0, hitInfo.Ptr, ctrl.Hwnd)
+            if (targetRow != lastMarkRow) {
                 NumPut("UInt", 0, insertMark, 4)
-                NumPut("Int", targetRow, insertMark, 8)
-            } else {
-                NumPut("Int", -1, insertMark, 8)
+                NumPut("Int", targetRow >= 0 ? targetRow : -1, insertMark, 8)
+                SendMessage(0x10A6, 0, insertMark.Ptr, ctrl.Hwnd)
+                lastMarkRow := targetRow
             }
-            SendMessage(0x10A6, 0, insertMark.Ptr,
-                ctrl.Hwnd) ; LVM_SETINSERTMARK：更新拖拽插入标记。
-
             Sleep 20
         }
     } finally Main.listDragActive := false
 
-    ; 拖拽结束：清除插入方向的辅助标记线
-    insertMark := Buffer(16, 0)
-    NumPut("UInt", 16, insertMark, 0)
+    ; 拖拽结束：清除插入辅助标记线并按释放点计算目标行索引。
+    NumPut("UInt", 0, insertMark, 4)
     NumPut("Int", -1, insertMark, 8)
     SendMessage(0x10A6, 0, insertMark.Ptr, ctrl.Hwnd)
-
-    ; 计算当前光标位置在此 ListView 中对应的行索引
-    pt := Buffer(8)
-    DllCall("user32\GetCursorPos", "Ptr", pt)
-    DllCall("user32\ScreenToClient", "Ptr", ctrl.Hwnd, "Ptr", pt)
-
-    hitInfo := Buffer(24, 0)
+    if DllCall("user32\GetCursorPos", "Ptr", pt, "Int") {
+        cursorValid := true
+        DllCall("user32\ScreenToClient", "Ptr", ctrl.Hwnd, "Ptr", pt)
+    }
+    if !cursorValid
+        return
     NumPut("Int", NumGet(pt, 0, "Int"), hitInfo, 0)
     NumPut("Int", NumGet(pt, 4, "Int"), hitInfo, 4)
     rawTargetRow := SendMessage(0x1012, 0, hitInfo.Ptr, ctrl.Hwnd)
-    targetRow := rawTargetRow + 1
-
     ; 空白区域按鼠标位置决定插入首行或末尾，避免拖到顶部却总被追加。
-    if (rawTargetRow < 0)
-        targetRow := NumGet(pt, 4, "Int") < 0 ? 1 : ctrl.GetCount() + 1
+    targetRow := rawTargetRow >= 0 ? rawTargetRow + 1
+        : (NumGet(pt, 4, "Int") < 0 ? 1 : ctrl.GetCount() + 1)
 
     ; 只捕获稳定路径和目标锚点。真正的顺序、列表和配置更新由共享工作门
     ; 串行提交，避免拖拽与暂停、删除、监控回调同时改写运行态。
@@ -732,7 +728,6 @@ RefreshMainWindowDisplay() {
             Main.btnSet, Main.btnSupport, Main.btnAbout]
         button.SetFont("s10 bold", systemFontName)
     Main.lv.SetFont("s12 c" UiThemeService.Color("Text"), fontName)
-    RefreshMainStatusIconAlignment()
     if Main.HasOwnProp("listHeader") && IsObject(Main.listHeader)
         Main.listHeader.SetLabels([Tr("序号"), Tr("守护对象"), Tr("状态")])
     Main.statsText.SetFont("s10 bold c"
@@ -757,6 +752,8 @@ RefreshMainWindowDisplay() {
     Main.gui.GetClientPos(,, &clientWidth)
     PositionMainCommandButtons(clientWidth)
     RefreshMainWindowTheme()
+    UiScaleService.RescaleWindowFonts(Main.gui)
+    RefreshMainStatusIconAlignment()
 
     ; 用户可能已在当前会话拖动列宽。语言或字体切换只更新显示内容，
     ; 不把尚未隐藏窗口落盘的列宽重置为上一次保存值。
@@ -780,7 +777,6 @@ RefreshMainWindowDisplay() {
     for button in [Main.btnAdd, Main.btnDel, Main.btnPause,
             Main.btnSet, Main.btnSupport, Main.btnAbout]
         button.Redraw()
-    UiScaleService.RescaleWindowFonts(Main.gui)
 }
 
 RefreshMainWindowTheme() {
@@ -833,6 +829,7 @@ ApplyDisplaySettingsHot(requestedLanguage, requestedFont,
     oldStateTexts := CaptureMainStateTexts()
     oldModules := GuiModules
     modulesReplaced := false
+    appliedScale := oldRequestedScale
     previousCritical := A_IsCritical
     Critical("On")
     try {
@@ -848,6 +845,7 @@ ApplyDisplaySettingsHot(requestedLanguage, requestedFont,
         App.uiScale := UiScaleService.GetRequested()
         App.applicationUpdateService.UiLanguage := newActualLanguage
         ResizeMainWindowForUiScale(oldRequestedScale, App.uiScale)
+        appliedScale := App.uiScale
         RefreshMainImageListForUiScale(oldRequestedScale, App.uiScale)
 
         TranslateMainStateTexts(oldActualLanguage, newActualLanguage)
@@ -877,6 +875,10 @@ ApplyDisplaySettingsHot(requestedLanguage, requestedFont,
             App.uiTheme := oldRequestedTheme
             App.uiScale := oldRequestedScale
             App.applicationUpdateService.UiLanguage := oldActualLanguage
+            if (appliedScale != oldRequestedScale) {
+                ResizeMainWindowForUiScale(appliedScale, oldRequestedScale)
+                RefreshMainImageListForUiScale(appliedScale, oldRequestedScale)
+            }
             RestoreMainStateTexts(oldStateTexts)
             RefreshMainWindowDisplay()
             if modulesReplaced
@@ -1053,8 +1055,6 @@ ToggleRunAsAdminCore(paths) {
                     displayName, stateObj.RunAsAdmin))
                 SetMainListAdminOverlay(row, stateObj.RunAsAdmin)
             }
-            if StateProcessIdentityIsValid(path, stateObj)
-                UpdateRunningState(path, stateObj)
             LogMsg(stateObj.RunAsAdmin
                 ? Tr("已启用以管理员身份运行：{1}", displayName)
                 : Tr("已关闭以管理员身份运行：{1}", displayName))
@@ -1293,7 +1293,7 @@ FinalizeManualStop(path, stateObj, expectedGeneration) {
     stateObj.ManualStopCreationIdentity := ""
     try ClearStateProcessIdentity(stateObj)
     try stateObj.TransitionTo(GuardPhase.Paused)
-    try UpdateState(path, Tr("⏸️ 已暂停"), stateObj, expectedGeneration,
+    try UpdateState(path, Tr("⏸️ 已暂停守护"), stateObj, expectedGeneration,
         true, GuardStatusKind.Paused)
     try LogMsg(Tr("已结束运行：{1}", path))
     return true
@@ -1521,8 +1521,7 @@ if (!App.isReloadedMode) {
     if App.showAtStartup
         ShowMainGuiWithOptions("w" App.savedWidth " h" App.savedHeight)
     else
-        ShowMainGuiWithOptions("w" App.savedWidth " h" App.savedHeight
-            " Hide")
+        ShowMainGuiWithOptions("w" App.savedWidth " h" App.savedHeight " Hide")
 }
 
 SetTimer(UpdateCountdownUI, 1000) ; 倒计时显示按整秒刷新

@@ -229,8 +229,8 @@ class VietnameseStrings {
             "⏳ 验证运行状态...",
                 "⏳ Đang xác minh trạng thái chạy...")
         catalog.Set(
-            "⏸️ 已暂停",
-                "⏸️ Đã tạm dừng")
+            "⏸️ 已暂停守护",
+                "⏸️ Đã tạm dừng giám sát")
         catalog.Set(
             "⏸️ 暂停",
                 "⏸️ Tạm dừng")
@@ -1700,6 +1700,11 @@ class VietnameseStrings {
             "Hoi khoi phuc tu lan dung thu may:")
         catalog.Set("每次恢复前询问的起始停止次数必须为 1-9999。",
             "So lan dung bat dau hoi khoi phuc phai nam trong khoang 1-9999.")
+        catalog.Set("七、日志与托盘", "7. Nhật ký và khay hệ thống")
+        catalog.Set("后台调度任务异常：{1}", "Lỗi tác vụ lập lịch nền: {1}")
+        catalog.Set("进程升级识别", "Nhận diện nâng cấp tiến trình")
+        catalog.Set("已识别同程序升级后的运行路径：{1} -> {2}",
+            "Đã nhận diện đường dẫn chạy sau nâng cấp của cùng chương trình: {1} -> {2}")
         return catalog
     }
 }

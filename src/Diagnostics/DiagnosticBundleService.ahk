@@ -113,9 +113,11 @@ class DiagnosticBundleService {
     }
 
     FindAvailableArchive(destinationDirectory, baseName) {
+        cleanDirectory := RegExReplace(Trim(String(destinationDirectory)),
+            "[\\/]+$", "")
         Loop 100 {
             suffix := A_Index == 1 ? "" : "-" A_Index
-            candidate := destinationDirectory "\" baseName suffix ".zip"
+            candidate := cleanDirectory "\" baseName suffix ".zip"
             if !FileExist(candidate)
                 return candidate
         }
@@ -147,8 +149,11 @@ class DiagnosticBundleService {
     }
 
     QuoteArgument(value) {
-        value := String(value)
-        return '"' StrReplace(value, '"', '\"') '"'
+        ; 按 CommandLineToArgvW 规则双写引号前与参数末尾的反斜杠，防止路径尾随斜杠转义闭合引号。
+        text := String(value)
+        escaped := RegExReplace(text, '(\\+)"', '$1$1"')
+        escaped := RegExReplace(escaped, '(\\+)$', '$1$1')
+        return '"' escaped '"'
     }
 
     QuotePowerShell(value) {

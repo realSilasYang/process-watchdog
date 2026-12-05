@@ -727,6 +727,196 @@ AssertScaledChoiceButtonTextRendering() {
     }
 }
 
+AssertOwnerDrawComboBoxContrast() {
+    previousScale := UiScaleService.GetRequested()
+    previousTheme := UiThemeService.GetRequestedTheme()
+    width := 280
+    height := 44
+    drawStructSize := A_PtrSize == 8 ? 64 : 48
+    itemHwndOffset := A_PtrSize == 8 ? 24 : 20
+    hdcOffset := itemHwndOffset + A_PtrSize
+    rectOffset := hdcOffset + A_PtrSize
+    for themeMode in ["dark", "light"] {
+        testGui := Gui("+ToolWindow")
+        screenDc := DllCall("user32\GetDC", "Ptr", 0, "Ptr")
+        targetDc := screenDc ? DllCall("gdi32\CreateCompatibleDC",
+            "Ptr", screenDc, "Ptr") : 0
+        targetBitmap := targetDc ? DllCall("gdi32\CreateCompatibleBitmap",
+            "Ptr", screenDc, "Int", width, "Int", height, "Ptr") : 0
+        previousBitmap := 0
+        combo := ""
+        try {
+            AssertRoundedButtonRenderer(screenDc && targetDc && targetBitmap,
+                "无法创建下拉框像素对比度验证画布")
+            previousBitmap := DllCall("gdi32\SelectObject", "Ptr", targetDc,
+                "Ptr", targetBitmap, "Ptr")
+            UiScaleService.Configure(150)
+            UiThemeService.Configure(themeMode)
+            testGui.BackColor := UiThemeService.Color("Window")
+            testGui.SetFont("s10 c" UiThemeService.Color("Text"),
+                "Microsoft YaHei UI")
+            ApplyNativeWindowTheme(testGui.Hwnd)
+            combo := testGui.Add("DropDownList",
+                "x16 y16 w220 +0x210 Choose3 c" UiThemeService.Color("Text")
+                    " -Border -E0x200",
+                AddComboBoxDisplayPadding(["跟随系统", "浅色", "深色"]))
+            testGui.Show("NoActivate " ScaleApplicationShowOptions("w260 h90"))
+            ApplyApplicationWindowScale(testGui)
+            ApplyDarkComboBoxTheme(combo.Hwnd, false)
+            handles := GetComboBoxThemeHandles(combo.Hwnd)
+            AssertRoundedButtonRenderer(
+                DarkComboBoxListThemeRegistry.ComboHandles.Has(handles.Combo)
+                    && DarkComboBoxListThemeRegistry.IsRegistered(handles.List),
+                "下拉框没有完成自绘与列表主题注册：" themeMode)
+            AssertRoundedButtonRenderer(combo.Value == 3,
+                "自绘下拉框未能保持初始选中项索引：" themeMode)
+            combo.Choose(2)
+            AssertRoundedButtonRenderer(combo.Value == 2,
+                "自绘下拉框未能保持按索引读写能力：" themeMode)
+            combo.Choose(3)
+
+            expectedSurface := ColorRefFromHex(UiThemeService.Color("Surface"))
+            expectedHoverHex := themeMode == "dark"
+                ? "005A9E"
+                : UiThemeService.Color("MenuHover")
+            expectedHover := ColorRefFromHex(expectedHoverHex)
+            expectedTextHex := themeMode == "dark"
+                ? "FFFFFF"
+                : UiThemeService.Color("Text")
+            expectedText := ColorRefFromHex(expectedTextHex)
+            AssertRoundedButtonRenderer(expectedHover != 0xFFFFFF,
+                "高亮行背景退化为纯白色：" themeMode)
+            AssertRoundedButtonRenderer(expectedHover != expectedText,
+                "高亮行背景色与文字色相同：" themeMode)
+
+            ; 验证未点击时即使拥有焦点也不高亮边框，仅在展开期间切换为主题强调边框。
+            unclickedColors := DarkComboBoxListThemeRegistry
+                .GetCollapsedVisualColors(combo.Hwnd, false, false)
+            openedColors := DarkComboBoxListThemeRegistry
+                .GetCollapsedVisualColors(combo.Hwnd, true, false)
+            AssertRoundedButtonRenderer(
+                unclickedColors.Border == UiThemeService.Color("Divider"),
+                "未点击下拉框边框错误出现高亮：" themeMode
+                    " border=" unclickedColors.Border)
+            AssertRoundedButtonRenderer(
+                openedColors.Border == (themeMode == "dark"
+                    ? "005A9E" : UiThemeService.Color("TabActive")),
+                "展开态下拉框边框没有使用强调色：" themeMode
+                    " border=" openedColors.Border)
+
+            drawItem := Buffer(drawStructSize, 0)
+            NumPut("UInt", Win32.ODT_COMBOBOX, drawItem, 0)
+            NumPut("UInt", 1, drawItem, 8)
+            NumPut("UInt", 1, drawItem, 12)
+            NumPut("UInt", Win32.ODS_SELECTED, drawItem, 16)
+            NumPut("Ptr", combo.Hwnd, drawItem, itemHwndOffset)
+            NumPut("Ptr", targetDc, drawItem, hdcOffset)
+            NumPut("Int", 0, "Int", 0, "Int", width, "Int", height,
+                drawItem, rectOffset)
+            AssertRoundedButtonRenderer(
+                OnDrawApplicationControl(0, drawItem.Ptr, Win32.WM_DRAWITEM,
+                    testGui.Hwnd) == 1,
+                "下拉框高亮项自绘消息未被接管：" themeMode)
+
+            cornerPixel := DllCall("gdi32\GetPixel", "Ptr", targetDc,
+                "Int", 0, "Int", 0, "UInt")
+            hoverBgPixel := DllCall("gdi32\GetPixel", "Ptr", targetDc,
+                "Int", width - 20, "Int", height // 2, "UInt")
+            AssertRoundedButtonRenderer(cornerPixel == expectedSurface,
+                "下拉框高亮行四角没有保持弹出列表底色：" themeMode)
+            AssertRoundedButtonRenderer(hoverBgPixel == expectedHover,
+                "下拉框高亮行背景色不符合主题悬浮色：" themeMode
+                    " actual=" Format("0x{:06X}", hoverBgPixel)
+                    " expected=" Format("0x{:06X}", expectedHover))
+
+            inkPixels := 0
+            hoverR := expectedHover & 0xFF
+            hoverG := (expectedHover >> 8) & 0xFF
+            hoverB := (expectedHover >> 16) & 0xFF
+            Loop height {
+                y := A_Index - 1
+                Loop width - 40 {
+                    x := A_Index + 4
+                    px := DllCall("gdi32\GetPixel", "Ptr", targetDc,
+                        "Int", x, "Int", y, "UInt")
+                    diff := Abs((px & 0xFF) - hoverR)
+                        + Abs(((px >> 8) & 0xFF) - hoverG)
+                        + Abs(((px >> 16) & 0xFF) - hoverB)
+                    if px != expectedSurface && diff >= 240
+                        inkPixels++
+                }
+            }
+            AssertRoundedButtonRenderer(inkPixels >= 25,
+                "下拉框高亮行没有绘制清晰可读的文字墨迹：" themeMode
+                    " ink=" inkPixels)
+
+            ; 验证普通未选中行与收起态自绘分支均无异常，且无双层亮框。
+            NumPut("UInt", 0, drawItem, 16)
+            AssertRoundedButtonRenderer(
+                OnDrawApplicationControl(0, drawItem.Ptr, Win32.WM_DRAWITEM,
+                    testGui.Hwnd) == 1
+                    && DllCall("gdi32\GetPixel", "Ptr", targetDc,
+                        "Int", width - 20, "Int", height // 2, "UInt")
+                            == expectedSurface,
+                "下拉框普通行背景色不符合列表底色：" themeMode)
+            NumPut("UInt", Win32.ODS_COMBOBOXEDIT | Win32.ODS_SELECTED
+                | Win32.ODS_FOCUS, drawItem, 16)
+            AssertRoundedButtonRenderer(
+                OnDrawApplicationControl(0, drawItem.Ptr, Win32.WM_DRAWITEM,
+                    testGui.Hwnd) == 1,
+                "下拉框收起区自绘分支没有成功完成：" themeMode)
+            expectedInput := ColorRefFromHex(UiThemeService.Color("Input"))
+            innerPadPixel := DllCall("gdi32\GetPixel", "Ptr", targetDc,
+                "Int", 5, "Int", height // 2, "UInt")
+            AssertRoundedButtonRenderer(innerPadPixel == expectedInput,
+                "下拉框收起区内部仍残留高亮内边框：" themeMode
+                    " actual=" Format("0x{:06X}", innerPadPixel))
+
+            ; 验证选中末项展开 3 项列表时顶部索引归零、无垂直滚动条且客户区严格等于 3 倍行高。
+            SendMessage(0x014F, 1, 0, combo.Hwnd)
+            listRect := Buffer(16, 0)
+            DllCall("user32\GetClientRect", "Ptr", handles.List,
+                "Ptr", listRect, "Int")
+            listStyle := DllCall("user32\GetWindowLongPtrW",
+                "Ptr", handles.List, "Int", -16, "Ptr")
+            itemHeight := SendMessage(Win32.CB_GETITEMHEIGHT, 0, 0, combo.Hwnd)
+            topIndex := SendMessage(Win32.CB_GETTOPINDEX, 0, 0, combo.Hwnd)
+            SendMessage(0x014F, 0, 0, combo.Hwnd)
+            AssertRoundedButtonRenderer(topIndex == 0
+                && (listStyle & 0x00200000) == 0
+                && NumGet(listRect, 12, "Int") == itemHeight * 3,
+                "下拉框展开时出现多余空白或残留滚动条：" themeMode
+                    " topIndex=" topIndex
+                    " vscroll=" ((listStyle & 0x00200000) != 0)
+                    " clientH=" NumGet(listRect, 12, "Int")
+                    " expected=" (itemHeight * 3))
+
+            UnregisterDarkComboBoxTheme(combo.Hwnd)
+            AssertRoundedButtonRenderer(
+                !DarkComboBoxListThemeRegistry.ComboHandles.Has(handles.Combo)
+                    && !DarkComboBoxListThemeRegistry.ComboStates.Has(handles.Combo)
+                    && !DarkComboBoxListThemeRegistry.IsRegistered(handles.List),
+                "注销下拉框主题后仍残留句柄注册：" themeMode)
+        } finally {
+            if combo
+                try UnregisterDarkComboBoxTheme(combo.Hwnd)
+            if previousBitmap
+                try DllCall("gdi32\SelectObject", "Ptr", targetDc,
+                    "Ptr", previousBitmap)
+            if targetBitmap
+                try DllCall("gdi32\DeleteObject", "Ptr", targetBitmap)
+            if targetDc
+                try DllCall("gdi32\DeleteDC", "Ptr", targetDc)
+            if screenDc
+                try DllCall("user32\ReleaseDC", "Ptr", 0, "Ptr", screenDc)
+            try UiScaleService.ReleaseWindow(testGui.Hwnd)
+            try testGui.Destroy()
+            UiScaleService.Configure(previousScale)
+            UiThemeService.Configure(previousTheme)
+        }
+    }
+}
+
 RunRoundedButtonRendererTests() {
     AssertRoundedButtonRenderer(RoundedButtonRenderer.EnsureStarted(),
         "GDI+ 按钮渲染器无法初始化")
@@ -753,5 +943,6 @@ RunRoundedButtonRendererTests() {
     AssertRoundedButtonAccessibility()
     AssertStatusBarGapLayout()
     AssertScaledChoiceButtonTextRendering()
+    AssertOwnerDrawComboBoxContrast()
     RoundedButtonRenderer.Shutdown()
 }

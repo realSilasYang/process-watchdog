@@ -4,6 +4,7 @@
 
 class GuiModuleRegistry {
     __New(mainGui) {
+        this.mainGui := mainGui
         this.display := CustomDisplayDialog(mainGui)
         this.environment := EnvironmentSettingsDialog(mainGui)
         this.log := LogWindow(mainGui)
@@ -17,10 +18,36 @@ class GuiModuleRegistry {
         this.tooltip := DarkTooltipWindow()
         this.historyToast := HistoryToastWindow()
         this.targetRelocation := TargetRelocationPrompt(mainGui)
+        this.prewarmed := false
         this.stopped := false
         if App.HasOwnProp("targetRelocationService")
             SetTimer(ObjBindMethod(App.targetRelocationService,
                 "RedeliverPending"), -1)
+        if !IsHeadlessWorkerLaunch() && IsSet(Main) && IsObject(Main)
+                && Main.HasOwnProp("lv") && IsObject(Main.lv)
+            this.EnsurePrewarmed()
+    }
+
+    EnsurePrewarmed() {
+        ; 启动末尾及显示设置热切换后预先完成字体、矢量图标、动态库与全部二级窗口装配，换取交互零等待。
+        if this.stopped || this.prewarmed || IsHeadlessWorkerLaunch()
+            return false
+        if !IsObject(this.mainGui) || !(this.mainGui is Gui)
+            return false
+        this.prewarmed := true
+        try LocalizationService.Prewarm()
+        try WatchdogTaskStatusCache.EnsureLoaded()
+        try PrewarmButtonLucideIcons(this.mainGui.Hwnd)
+        try EnsureIconResampler()
+        for module in [this.tooltip, this.historyToast, this.settings,
+                this.addItem, this.supportInfo, this.help, this.about,
+                this.donation, this.display, this.environment, this.log,
+                this.batchOutputLogNotice] {
+            if this.stopped
+                break
+            try module.Prewarm()
+        }
+        return true
     }
 
     HideTransientWindows() {
@@ -33,19 +60,19 @@ class GuiModuleRegistry {
         if this.stopped
             return
         this.stopped := true
-        ; 先关闭可能拥有后台工作器的窗口，再清理其独立提示窗。
+        ; 先关闭可能拥有后台工作器的窗口，再销毁全部热驻留二级窗口与提示窗资源。
         try this.addItem.Shutdown()
-        try this.log.Close()
-        try this.batchOutputLogNotice.Close()
-        try this.settings.Close()
-        try this.donation.Close()
-        try this.about.Close()
-        try this.help.Close()
-        try this.supportInfo.Close()
-        try this.display.Close()
-        try this.environment.Close()
-        try this.tooltip.Close()
-        try this.historyToast.Close()
+        try this.log.Shutdown()
+        try this.batchOutputLogNotice.Shutdown()
+        try this.settings.Shutdown()
+        try this.donation.Shutdown()
+        try this.about.Shutdown()
+        try this.help.Shutdown()
+        try this.supportInfo.Shutdown()
+        try this.display.Shutdown()
+        try this.environment.Shutdown()
+        try this.tooltip.Shutdown()
+        try this.historyToast.Shutdown()
         try this.targetRelocation.Shutdown()
     }
 }
@@ -62,6 +89,7 @@ ShutdownApplication(*) {
         if IsSet(App) {
             App.guardMutationQueue.Shutdown()
             App.guardRuntime.Shutdown()
+            App.processSnapshots.Stop()
         }
     } catch as shutdownError {
         ReportShutdownFailure(Tr("核心守护"), shutdownError)
@@ -183,11 +211,13 @@ ShutdownApplicationResources(*) {
     if App.appsDirty
         try SaveAppsToIni(false)
     try SetTimer(App.configSaveRetryTimer, 0)
+    try App.processSnapshots.Stop()
     try App.ClearPendingProcessSnapshot()
     try App.applicationUpdateService.Shutdown()
     try App.svgRenderer.Shutdown()
     ReleaseApplicationMutex()
     try ReleaseWindowIcons(A_ScriptHwnd)
+    try ReleaseCachedApplicationIcons()
 }
 
 OnManagedWindowSystemCommand(wParam, lParam, msg, hwnd) {

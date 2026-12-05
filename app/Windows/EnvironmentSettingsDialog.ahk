@@ -5,10 +5,15 @@
 class EnvironmentSettingsDialog extends ManagedWindow {
     __New(mainGui) {
         this.owner := mainGui
+        this.windowWidth := 680
+        this.windowHeight := 525
+        this.warmLayoutKey := ""
         this.path := ""
         this.state := ""
         this.isShortcut := false
         this.supportsCustomRuntime := false
+        this.targetEdit := ""
+        this.directIdentityEdit := ""
         this.runtimePathEdit := ""
         this.runtimeArgsEdit := ""
         this.workDirEdit := ""
@@ -29,19 +34,110 @@ class EnvironmentSettingsDialog extends ManagedWindow {
         this.currentResolutionSource := ""
     }
 
+    GetLayoutKey(isShortcut, supportsCustomRuntime) {
+        return (isShortcut ? "lnk" : "direct") "|"
+            . (supportsCustomRuntime ? "runtime" : "fixed")
+    }
+
+    Prewarm() {
+        if this.IsOpen() || this.HasWarmGui(this.owner)
+            return true
+        if !IsObject(this.owner)
+            return false
+        sampleIsShortcut := false
+        sampleSupportsRuntime := false
+        if IsSet(App) && IsObject(App) && App.HasOwnProp("appOrder")
+                && App.appOrder.Length > 0 {
+            firstPath := App.appOrder[1]
+            SplitPath(firstPath, , , &ext)
+            sampleIsShortcut := StrLower(ext) == "lnk"
+            sampleSupportsRuntime := TargetSpecFactory
+                .SupportsCustomRuntime(firstPath)
+        }
+        return this.PrewarmLayout(sampleIsShortcut, sampleSupportsRuntime)
+    }
+
+    PrewarmLayout(isShortcut, supportsCustomRuntime) {
+        this.isShortcut := !!isShortcut
+        this.supportsCustomRuntime := !!supportsCustomRuntime
+        if !this.CreateWarmOwnedGui(this.owner, "-MinimizeBox -MaximizeBox",
+                Tr("进程识别与启动设置"))
+            return false
+        try {
+            this.BuildWindowContents("", {})
+            this.warmLayoutKey := this.GetLayoutKey(this.isShortcut,
+                this.supportsCustomRuntime)
+            ShowApplicationWindow(this.gui,
+                "Hide Center w" this.windowWidth " h" this.windowHeight)
+            return true
+        } catch as prewarmErr {
+            this.Shutdown()
+            throw prewarmErr
+        }
+    }
+
     Show(path, stateObj) {
         if this.ShowExisting()
             return
 
+        SplitPath(path, , , &pathExtension)
+        nextIsShortcut := StrLower(pathExtension) == "lnk"
+        nextSupportsRuntime := TargetSpecFactory.SupportsCustomRuntime(path)
+        neededLayoutKey := this.GetLayoutKey(nextIsShortcut,
+            nextSupportsRuntime)
+
+        if this.warmKeepAlive {
+            if !this.HasWarmGui(this.owner)
+                    || this.warmLayoutKey != neededLayoutKey {
+                this.ResetDialogControls(true)
+                if !this.PrewarmLayout(nextIsShortcut, nextSupportsRuntime)
+                    return
+            }
+            this.path := path
+            this.state := stateObj
+            this.isShortcut := nextIsShortcut
+            this.supportsCustomRuntime := nextSupportsRuntime
+            this.SyncTargetState(path, stateObj)
+            if !this.ActivateWarmOwnedGui(this.owner)
+                return
+            ShowApplicationWindow(this.gui,
+                "Center w" this.windowWidth " h" this.windowHeight)
+            ShowSingleLineEditFromStart(this.targetEdit)
+            if this.directIdentityEdit
+                ShowSingleLineEditFromStart(this.directIdentityEdit)
+            if this.resolvedTargetEdit
+                ShowSingleLineEditFromStart(this.resolvedTargetEdit)
+            this.UpdateEnvironmentScrollBar()
+            return
+        }
+
         this.path := path
         this.state := stateObj
-        SplitPath(path, , , &pathExtension)
-        this.isShortcut := StrLower(pathExtension) == "lnk"
-        this.supportsCustomRuntime := TargetSpecFactory
-            .SupportsCustomRuntime(path)
+        this.isShortcut := nextIsShortcut
+        this.supportsCustomRuntime := nextSupportsRuntime
+        if !this.CreateOwnedGui(this.owner, "-MinimizeBox -MaximizeBox",
+            Tr("进程识别与启动设置"))
+            return
+        try {
+            this.BuildWindowContents(path, stateObj)
+            ShowApplicationWindow(this.gui,
+                "Center w" this.windowWidth " h" this.windowHeight)
+            ShowSingleLineEditFromStart(this.targetEdit)
+            if this.directIdentityEdit
+                ShowSingleLineEditFromStart(this.directIdentityEdit)
+            if this.resolvedTargetEdit
+                ShowSingleLineEditFromStart(this.resolvedTargetEdit)
+            this.UpdateEnvironmentScrollBar()
+        } catch as openErr {
+            this.Shutdown()
+            throw openErr
+        }
+    }
 
+    BuildWindowContents(path, stateObj) {
         isCompact := LocalizationService.UsesCompactLayout()
-        windowWidth := isCompact ? 680 : 820
+        this.windowWidth := isCompact ? 680 : 820
+        windowWidth := this.windowWidth
         contentX := 20
         contentWidth := windowWidth - contentX * 2
         columnGap := 27
@@ -52,72 +148,120 @@ class EnvironmentSettingsDialog extends ManagedWindow {
         fieldInputWidth := rightWidth - fieldButtonWidth - 10
         contentBottomY := this.supportsCustomRuntime ? 674 : 466
         actionY := contentBottomY + 14
-        windowHeight := contentBottomY + 59
+        this.windowHeight := contentBottomY + 59
+        this.directIdentityEdit := ""
+        this.runtimePathEdit := ""
+        this.runtimeArgsEdit := ""
+        this.resolvedTargetBackground := ""
+        this.resolvedTargetEdit := ""
+        this.autoResolveRadio := ""
+        this.autoResolveLabel := ""
+        this.manualResolveRadio := ""
+        this.manualResolveLabel := ""
+        this.resolutionSourceText := ""
+        this.resolutionStatusText := ""
+        this.resolutionActionButton := ""
 
-        if !this.CreateOwnedGui(this.owner, "-MinimizeBox -MaximizeBox",
-            Tr("进程识别与启动设置"))
-            return
-        try {
-            InitializeApplicationWindow(this.gui, "norm s10")
+        InitializeApplicationWindow(this.gui, "norm s10")
 
-            this.gui.Add("Text", "x" contentX " y14 w" contentWidth
-                " h20 BackgroundTrans", Tr("守护对象："))
-            targetInput := AddCenteredSingleLineEdit(this.gui, contentX, 36,
-                contentWidth, 26, path, "ReadOnly",
-                UiThemeService.Color("Surface"))
-            RegisterTextInputControl(targetInput.Edit, true)
-            SetDarkControl(targetInput.Edit.Hwnd)
-            this.gui.Add("Text", "x" contentX " y75 w" contentWidth
-                " h1 Background" UiThemeService.Color("Divider"))
+        this.gui.Add("Text", "x" contentX " y14 w" contentWidth
+            " h20 BackgroundTrans", Tr("守护对象："))
+        targetInput := AddCenteredSingleLineEdit(this.gui, contentX, 36,
+            contentWidth, 26, path, "ReadOnly",
+            UiThemeService.Color("Surface"))
+        this.targetEdit := targetInput.Edit
+        RegisterTextInputControl(this.targetEdit, true)
+        SetDarkControl(this.targetEdit.Hwnd)
+        this.gui.Add("Text", "x" contentX " y75 w" contentWidth
+            " h1 Background" UiThemeService.Color("Divider"))
 
-            this.identitySectionTitle := this.AddSectionTitle(contentX, 88,
-                leftWidth, Tr("进程识别"))
-            this.launchSectionTitle := this.AddSectionTitle(rightX, 88,
-                rightWidth, Tr("启动环境"))
-            dividerX := contentX + leftWidth + Floor(columnGap / 2)
-            this.gui.Add("Text", "x" dividerX " y88 w1 h"
-                (contentBottomY - 97) " Background"
-                UiThemeService.Color("Divider"))
+        this.identitySectionTitle := this.AddSectionTitle(contentX, 88,
+            leftWidth, Tr("进程识别"))
+        this.launchSectionTitle := this.AddSectionTitle(rightX, 88,
+            rightWidth, Tr("启动环境"))
+        dividerX := contentX + leftWidth + Floor(columnGap / 2)
+        this.gui.Add("Text", "x" dividerX " y88 w1 h"
+            (contentBottomY - 97) " Background"
+            UiThemeService.Color("Divider"))
 
-            if this.isShortcut
-                this.BuildShortcutIdentitySection(contentX, leftWidth,
-                    fieldButtonWidth, stateObj)
-            else
-                this.BuildDirectIdentitySection(contentX, leftWidth, path)
-            this.BuildLaunchEnvironmentSection(rightX, rightWidth,
-                fieldInputWidth, fieldButtonWidth, stateObj)
+        if this.isShortcut
+            this.BuildShortcutIdentitySection(contentX, leftWidth,
+                fieldButtonWidth, stateObj)
+        else
+            this.BuildDirectIdentitySection(contentX, leftWidth, path)
+        this.BuildLaunchEnvironmentSection(rightX, rightWidth,
+            fieldInputWidth, fieldButtonWidth, stateObj)
 
-            this.gui.Add("Text", "x" contentX " y" contentBottomY " w"
-                contentWidth
-                " h1 Background" UiThemeService.Color("Divider"))
-            actionStartX := Round((windowWidth - 170) / 2)
-            btnSave := this.gui.Add("Text", "x" actionStartX
-                " y" actionY " w80 h28 Center 0x200 Background"
-                    UiThemeService.Color("Save") " c"
-                    UiThemeService.Color("ButtonText"), Tr("保存"))
-            btnCancel := this.gui.Add("Text", "x" (actionStartX + 90)
-                " y" actionY " w80 h28 Center 0x200 Background"
-                    UiThemeService.Color("Toolbar") " c"
-                    UiThemeService.Color("ToolbarText"), Tr("取消"))
-            RegisterHoverButton(btnSave, UiThemeService.Color("Save"))
-            RegisterHoverButton(btnCancel, UiThemeService.Color("Toolbar"))
-            RegisterButtonClick(btnSave, ObjBindMethod(this, "Save"),
-                ButtonFeedbackMode.Dismissive)
-            RegisterButtonClick(btnCancel, ObjBindMethod(this, "Close"),
-                ButtonFeedbackMode.Dismissive)
+        this.gui.Add("Text", "x" contentX " y" contentBottomY " w"
+            contentWidth
+            " h1 Background" UiThemeService.Color("Divider"))
+        actionStartX := Round((windowWidth - 170) / 2)
+        btnSave := this.gui.Add("Text", "x" actionStartX
+            " y" actionY " w80 h28 Center 0x200 Background"
+                UiThemeService.Color("Save") " c"
+                UiThemeService.Color("ButtonText"), Tr("保存"))
+        btnCancel := this.gui.Add("Text", "x" (actionStartX + 90)
+            " y" actionY " w80 h28 Center 0x200 Background"
+                UiThemeService.Color("Toolbar") " c"
+                UiThemeService.Color("ToolbarText"), Tr("取消"))
+        RegisterHoverButton(btnSave, UiThemeService.Color("Save"))
+        RegisterHoverButton(btnCancel, UiThemeService.Color("Toolbar"))
+        RegisterButtonClick(btnSave, ObjBindMethod(this, "Save"),
+            ButtonFeedbackMode.Dismissive)
+        RegisterButtonClick(btnCancel, ObjBindMethod(this, "Close"),
+            ButtonFeedbackMode.Dismissive)
 
-            this.gui.OnEvent("Close", ObjBindMethod(this, "Close"))
-            this.gui.OnEvent("Escape", ObjBindMethod(this, "Close"))
-            ShowApplicationWindow(this.gui, "w" windowWidth " h"
-                windowHeight)
-            ShowSingleLineEditFromStart(targetInput.Edit)
-            if this.resolvedTargetEdit
-                ShowSingleLineEditFromStart(this.resolvedTargetEdit)
-            this.UpdateEnvironmentScrollBar()
-        } catch as openErr {
-            this.Close()
-            throw openErr
+        this.gui.OnEvent("Close", ObjBindMethod(this, "Close"))
+        this.gui.OnEvent("Escape", ObjBindMethod(this, "Close"))
+    }
+
+    SyncTargetState(path, stateObj) {
+        if this.targetEdit
+            this.targetEdit.Value := path
+        if this.directIdentityEdit
+            this.directIdentityEdit.Value := path
+        if this.isShortcut && this.resolvedTargetEdit {
+            isManual := stateObj.HasOwnProp("ResolvedTargetManual")
+                && !!stateObj.ResolvedTargetManual
+            this.autoResolveRadio.Value := isManual ? 0 : 1
+            this.manualResolveRadio.Value := isManual ? 1 : 0
+            savedTarget := stateObj.HasOwnProp("ResolvedTarget")
+                ? stateObj.ResolvedTarget : ""
+            resolutionSource := stateObj.HasOwnProp("ShortcutTargetSource")
+                ? stateObj.ShortcutTargetSource : ""
+            displayTarget := isManual ? savedTarget
+                : App.shortcutTargetResolver.ResolveForState(path,
+                    savedTarget, &resolutionSource)
+            if isManual
+                resolutionSource := "用户指定"
+            this.resolvedTargetEdit.Opt((isManual ? "-ReadOnly" : "+ReadOnly")
+                " Background" UiThemeService.Color(isManual ? "Input" : "Surface"))
+            this.resolvedTargetBackground.Opt("Background"
+                UiThemeService.Color(isManual ? "Input" : "Surface"))
+            this.resolvedTargetEdit.Value := displayTarget
+            this.resolutionActionButton.Text := isManual
+                ? Tr("选择程序") : Tr("重新识别")
+            SetButtonLucideIcon(this.resolutionActionButton,
+                isManual ? "folder-open.svg" : "scan-search.svg", 14, 6,
+                isManual ? "theme:BrowseIcon" : "theme:QueryIcon")
+            this.currentResolutionSource := resolutionSource
+            this.UpdateResolutionPresentation()
         }
+        if this.runtimePathEdit
+            this.runtimePathEdit.Value := stateObj.HasOwnProp("RuntimePath")
+                ? stateObj.RuntimePath : ""
+        if this.runtimeArgsEdit
+            this.runtimeArgsEdit.Value := stateObj.HasOwnProp("RuntimeArgs")
+                ? stateObj.RuntimeArgs : ""
+        if this.workDirEdit
+            this.workDirEdit.Value := stateObj.HasOwnProp("WorkDir")
+                ? stateObj.WorkDir : ""
+        if this.argsEdit
+            this.argsEdit.Value := stateObj.HasOwnProp("Args")
+                ? stateObj.Args : ""
+        if this.envEdit
+            this.envEdit.Value := stateObj.HasOwnProp("EnvVars")
+                ? stateObj.EnvVars : ""
     }
 
     AddSectionTitle(x, y, width, text) {
@@ -172,10 +316,10 @@ class EnvironmentSettingsDialog extends ManagedWindow {
         resolutionSource := stateObj.HasOwnProp("ShortcutTargetSource")
             ? stateObj.ShortcutTargetSource : ""
         displayTarget := savedTarget
-        if !isManual
+        if !isManual && this.path != ""
             displayTarget := App.shortcutTargetResolver.ResolveForState(
                 this.path, savedTarget, &resolutionSource)
-        else
+        else if isManual
             resolutionSource := "用户指定"
         resolvedInput := AddCenteredSingleLineEdit(this.gui, x, 213,
             editWidth, 26, displayTarget, isManual ? "" : "ReadOnly",
@@ -224,8 +368,9 @@ class EnvironmentSettingsDialog extends ManagedWindow {
             " h20 BackgroundTrans", Tr("用于判断运行状态的目标："))
         directInput := AddCenteredSingleLineEdit(this.gui, x, 195, width,
             26, path, "ReadOnly", UiThemeService.Color("Surface"))
-        RegisterTextInputControl(directInput.Edit, true)
-        SetDarkControl(directInput.Edit.Hwnd)
+        this.directIdentityEdit := directInput.Edit
+        RegisterTextInputControl(this.directIdentityEdit, true)
+        SetDarkControl(this.directIdentityEdit.Hwnd)
         this.gui.Add("Text", "x" x " y229 w" width
             " h40 BackgroundTrans c" UiThemeService.Color("HintText"),
             Tr("识别状态：启动入口与监控目标一致。"))
@@ -673,11 +818,26 @@ class EnvironmentSettingsDialog extends ManagedWindow {
     }
 
     Close(*) {
-        this.DestroyGui()
+        this.path := ""
+        this.state := ""
+        if this.warmKeepAlive {
+            this.HideWarmGui()
+            return
+        }
+        this.Shutdown()
+    }
+
+    ResetDialogControls(keepWarmFlag := false) {
+        this.DestroyWarmGui()
+        if keepWarmFlag
+            this.warmKeepAlive := true
+        this.warmLayoutKey := ""
         this.path := ""
         this.state := ""
         this.isShortcut := false
         this.supportsCustomRuntime := false
+        this.targetEdit := ""
+        this.directIdentityEdit := ""
         this.runtimePathEdit := ""
         this.runtimeArgsEdit := ""
         this.workDirEdit := ""
@@ -696,5 +856,9 @@ class EnvironmentSettingsDialog extends ManagedWindow {
         this.resolutionStatusText := ""
         this.resolutionActionButton := ""
         this.currentResolutionSource := ""
+    }
+
+    Shutdown(*) {
+        this.ResetDialogControls(false)
     }
 }

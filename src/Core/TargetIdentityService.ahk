@@ -50,7 +50,7 @@ class TargetIdentityService {
         return ""
     }
 
-    RefreshShortcut(path, stateObj, force := false) {
+    RefreshShortcut(path, stateObj, force := false, minIntervalMs := 0) {
         SplitPath(path, , , &extension)
         if (StrLower(extension) != "lnk" || !this.IsCurrent(path, stateObj))
             return false
@@ -58,9 +58,11 @@ class TargetIdentityService {
             && stateObj.ResolvedTargetManual)
             return false
         nowTicks := this.Callbacks.Now.Call()
+        refreshIntervalMs := minIntervalMs > 0
+            ? minIntervalMs : TargetIdentityService.ShortcutRefreshIntervalMs
         if (!force && stateObj.HasOwnProp("ShortcutResolveCheckedTicks")
             && nowTicks - stateObj.ShortcutResolveCheckedTicks
-                < TargetIdentityService.ShortcutRefreshIntervalMs)
+                < refreshIntervalMs)
             return false
         stateObj.ShortcutResolveCheckedTicks := nowTicks
 
@@ -145,8 +147,19 @@ class TargetIdentityService {
 
     GetTargetSubjectPath(path) {
         SplitPath(path, , , &extension)
-        if (StrLower(extension) != "lnk")
+        if (StrLower(extension) != "lnk") {
+            if !FileExist(path) && this.Runtime.appStates.Has(path) {
+                stateObj := this.Runtime.appStates[path]
+                if IsObject(stateObj)
+                    && stateObj.HasOwnProp("ActiveExecutablePath")
+                    && stateObj.ActiveExecutablePath != ""
+                    && FileExist(stateObj.ActiveExecutablePath)
+                    && !DirExist(stateObj.ActiveExecutablePath) {
+                    return stateObj.ActiveExecutablePath
+                }
+            }
             return path
+        }
         effectiveTarget := this.GetMonitoredTargetPath(path)
         return effectiveTarget != "" ? effectiveTarget : path
     }

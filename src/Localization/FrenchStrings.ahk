@@ -229,8 +229,8 @@ class FrenchStrings {
             "⏳ 验证运行状态...",
                 "⏳ Vérification de l'état d'exécution...")
         catalog.Set(
-            "⏸️ 已暂停",
-                "⏸️ Suspendu")
+            "⏸️ 已暂停守护",
+                "⏸️ Surveillance suspendue")
         catalog.Set(
             "⏸️ 暂停",
                 "⏸️ Suspendre")
@@ -1638,6 +1638,11 @@ class FrenchStrings {
             "Demander la recuperation a partir de l'arret numero :")
         catalog.Set("每次恢复前询问的起始停止次数必须为 1-9999。",
             "Le nombre d'arrets avant la confirmation de reprise doit etre compris entre 1 et 9999.")
+        catalog.Set("七、日志与托盘", "7. Journaux et zone de notification")
+        catalog.Set("后台调度任务异常：{1}", "Erreur d'une tâche planifiée en arrière-plan : {1}")
+        catalog.Set("进程升级识别", "Identification après mise à jour du processus")
+        catalog.Set("已识别同程序升级后的运行路径：{1} -> {2}",
+            "Chemin d'exécution mis à jour détecté pour le même programme : {1} -> {2}")
         return catalog
     }
 }

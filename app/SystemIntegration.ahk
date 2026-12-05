@@ -494,6 +494,81 @@ HandleApplicationUpdateCheckResult(result, interactive := false,
 }
 
 
+; 计划任务状态缓存避免切换或打开设置页时在 UI 线程同步等待计划任务 COM 服务。
+class WatchdogTaskStatusCache {
+    static Populated := false
+    static Exists := false
+    static Owned := false
+    static ProjectOwned := false
+    static RunLevel := -1
+    static UpdatedTicks := 0
+
+    static EnsureLoaded() {
+        if this.Populated
+            return this.Snapshot()
+        return this.Refresh()
+    }
+
+    static Refresh(rootFolder := "") {
+        task := GetWatchdogTask(rootFolder)
+        return this.StoreTask(task)
+    }
+
+    static StoreTask(task, overrideRunLevel := -999) {
+        this.Populated := true
+        this.UpdatedTicks := GetTickCount64()
+        if !task {
+            this.Exists := false
+            this.Owned := false
+            this.ProjectOwned := false
+            this.RunLevel := -1
+            return this.Snapshot()
+        }
+        this.Exists := true
+        this.Owned := IsOwnedWatchdogTask(task)
+        this.ProjectOwned := this.Owned || IsProjectWatchdogTask(task)
+        if overrideRunLevel != -999 {
+            this.RunLevel := overrideRunLevel ? 1 : 0
+        } else {
+            try this.RunLevel := Integer(task.Definition.Principal.RunLevel)
+            catch
+                this.RunLevel := -1
+        }
+        return this.Snapshot()
+    }
+
+    static StoreNone() {
+        this.Populated := true
+        this.Exists := false
+        this.Owned := false
+        this.ProjectOwned := false
+        this.RunLevel := -1
+        this.UpdatedTicks := GetTickCount64()
+        return this.Snapshot()
+    }
+
+    static StoreRegistered(runAsAdministrator := true) {
+        this.Populated := true
+        this.Exists := true
+        this.Owned := true
+        this.ProjectOwned := true
+        this.RunLevel := runAsAdministrator ? 1 : 0
+        this.UpdatedTicks := GetTickCount64()
+        return this.Snapshot()
+    }
+
+    static Snapshot() {
+        return {
+            Populated: this.Populated,
+            Exists: this.Exists,
+            Owned: this.Owned,
+            ProjectOwned: this.ProjectOwned,
+            RunLevel: this.RunLevel,
+            UpdatedTicks: this.UpdatedTicks
+        }
+    }
+}
+
 ; 计划任务使用 COM 接口读取和写入，操作前先确认同名任务确实属于当前脚本。
 GetWatchdogTask(rootFolder := "") {
     try {
@@ -532,14 +607,21 @@ SynchronizeWatchdogTaskElevation(runAsAdministrator := true) {
     service.Connect()
     rootFolder := service.GetFolder("\")
     task := GetWatchdogTask(rootFolder)
-    if !task || !IsProjectWatchdogTask(task)
+    if !task || !IsProjectWatchdogTask(task) {
+        WatchdogTaskStatusCache.StoreTask(task)
         return false
-    if WatchdogTaskRunLevelMatches(task, runAsAdministrator)
+    }
+    if WatchdogTaskRunLevelMatches(task, runAsAdministrator) {
+        WatchdogTaskStatusCache.StoreTask(task)
         return true
+    }
     taskDefinition := task.Definition
     taskDefinition.Principal.RunLevel := runAsAdministrator ? 1 : 0
     rootFolder.RegisterTaskDefinition("进程守护小助手", taskDefinition,
         6, "", "", 3)
+    WatchdogTaskStatusCache.StoreTask(task, runAsAdministrator ? 1 : 0)
+    if IsSet(GuiModules) && IsObject(GuiModules) && !GuiModules.stopped
+        try GuiModules.settings.UpdateTaskButtonStatus(true)
     return true
 }
 
@@ -569,7 +651,11 @@ IsProjectWatchdogTask(task) {
 }
 
 UpdateTaskButtonStatus() {
-    GuiModules.settings.UpdateTaskButtonStatus()
+    WatchdogTaskStatusCache.EnsureLoaded()
+    if IsSet(GuiModules) && IsObject(GuiModules) && !GuiModules.stopped {
+        GuiModules.EnsurePrewarmed()
+        GuiModules.settings.UpdateTaskButtonStatus(true)
+    }
 }
 
 ; 切换当前用户登录时启动的计划任务；同名但目标不同的任务只提示冲突，绝不覆盖或删除。
@@ -594,6 +680,7 @@ ToggleTask(ownerGui := "", *) {
         if taskOwnedByCurrentEntry {
             ; 已确认所有权后才允许删除，避免误伤用户自行创建的同名任务。
             rootFolder.DeleteTask("进程守护小助手", 0)
+            WatchdogTaskStatusCache.StoreNone()
             LogMsg(Tr("已删除自启计划任务。"))
         } else {
             if taskOwnedByProject {
@@ -643,6 +730,7 @@ ToggleTask(ownerGui := "", *) {
 
             ; 参数 6 表示创建或更新；前面的所有权检查保证这里不会覆盖别人的同名任务。
             rootFolder.RegisterTaskDefinition("进程守护小助手", taskDef, 6, "", "", 3)
+            WatchdogTaskStatusCache.StoreRegistered(App.runAsAdministrator)
 
             if App.runAsAdministrator
                 LogMsg(Tr("已创建最高权限的开机自启计划任务（Win10 配置，适配笔记本）。"))

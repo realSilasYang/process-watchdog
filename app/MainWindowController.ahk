@@ -194,8 +194,13 @@ MainListWheelSubclassProc(hwnd, message, wParam, lParam, subclassId,
         if message == Win32.WM_LBUTTONDOWN
                 || message == Win32.WM_KEYDOWN
             StopMainListSmoothScroll(true)
-        if message == Win32.WM_NCDESTROY
+        if message == Win32.WM_NCDESTROY {
             Main.listWheelSubclassAttached := false
+            if Main.listWheelSubclassCallback
+                DllCall("comctl32\RemoveWindowSubclass", "Ptr", hwnd,
+                    "Ptr", Main.listWheelSubclassCallback, "UPtr",
+                    MainWindow.ListWheelSubclassId, "Int")
+        }
     } catch {
         ; 原生回调边界不得接收 AHK 异常。
     }
@@ -805,7 +810,7 @@ BeginManualRestartRequests(paths) {
             if !wasEnabled {
                 stateObj.Enabled := 0
                 stateObj.TransitionTo(GuardPhase.Paused)
-                UpdateState(path, Tr("⏸️ 已暂停"), stateObj,
+                UpdateState(path, Tr("⏸️ 已暂停守护"), stateObj,
                     stateObj.Generation)
             } else {
                 UpdateState(path, Tr("❌ 无法停止原进程"), stateObj,
@@ -1146,17 +1151,34 @@ ShowMainGui(*) {
 ResizeMainWindowForUiScale(previousScale, nextScale) {
     if previousScale == nextScale || !IsSet(Main) || !Main.gui
         return false
+    ratio := nextScale / previousScale
+    ; 先放宽最小尺寸并同步缩放固定列宽，避免从高倍率切回低倍率时被旧 MinSize 卡住。
+    try Main.gui.Opt("+MinSize" UiScaleService.Scale(
+        WindowLayoutService.StructuralMinimumWidth) "x"
+        UiScaleService.Scale(300))
+    if Main.HasOwnProp("lv") && IsObject(Main.lv) && Main.lv.Hwnd {
+        c2Pixels := SendMessage(Win32.LVM_GETCOLUMNWIDTH, 1, 0, Main.lv.Hwnd)
+        if c2Pixels > 0
+            SendMessage(0x101E, 1, Max(1, Round(c2Pixels * ratio)),
+                Main.lv.Hwnd)
+        try Main.lv.ModifyCol(4, "Center " UiScaleService.Scale(48))
+    }
+    if DllCall("user32\IsIconic", "Ptr", Main.gui.Hwnd, "Int")
+        return true
     try Main.gui.GetClientPos(,, &clientWidth, &clientHeight)
     catch
         return false
     if clientWidth <= 0 || clientHeight <= 0
         return false
-    ratio := nextScale / previousScale
+    if DllCall("user32\IsZoomed", "Ptr", Main.gui.Hwnd, "Int") {
+        GuiResized(Main.gui, 1, clientWidth, clientHeight)
+        return true
+    }
     targetWidth := Max(1, Round(clientWidth * ratio))
     targetHeight := Max(1, Round(clientHeight * ratio))
     visible := DllCall("user32\IsWindowVisible", "Ptr", Main.gui.Hwnd,
         "Int") != 0
-    Main.gui.Show((visible ? "" : "Hide ") "w" targetWidth
+    Main.gui.Show((visible ? "NoActivate " : "Hide ") "w" targetWidth
         " h" targetHeight)
     return true
 }

@@ -3,7 +3,7 @@
 ; 路径始终保存在隐藏身份列中，显示名称、图标和状态文案不参与目标身份判断。
 
 GetGuardActivationStatus(enabled) {
-    return enabled ? Tr("初始化...") : Tr("⏸️ 已暂停")
+    return enabled ? Tr("初始化...") : Tr("⏸️ 已暂停守护")
 }
 
 GetGuardActivationStatusKind(enabled) {
@@ -44,10 +44,12 @@ RegisterApp(path, enabled := 1, runAsAdmin := 0, workingDirectory := "", argumen
     try contentSize := Max(0, Integer(storedContentSize))
     catch
         contentSize := 0
-    contentSignature := App.targetFileInspector.GetContentSignature(path)
-    if contentSignature.Available {
-        contentHash := contentSignature.ContentHash
-        contentSize := contentSignature.FileSize
+    if App.targetRelocationService.IsEligiblePath(path) {
+        contentSignature := App.targetFileInspector.GetContentSignature(path)
+        if contentSignature.Available {
+            contentHash := contentSignature.ContentHash
+            contentSize := contentSignature.FileSize
+        }
     }
     displayConfig := App.displayConfigCodec.Normalize(displayConfig)
     initialStatus := GetGuardActivationStatus(enabled)
@@ -576,11 +578,27 @@ ProcessEditFinishCore(GuiCtrlObj, Item, sessionId := 0) {
     StartNextInlineEdit(GuiCtrlObj, sessionId)
 }
 
+GetCurrentCustomOrderedPaths() {
+    if IsSet(App) && IsObject(App)
+        && App.HasOwnProp("watchlistPersistenceService")
+        && IsObject(App.watchlistPersistenceService)
+        && App.HasOwnProp("appOrder") && App.HasOwnProp("appStates") {
+        return App.watchlistPersistenceService.BuildOrderedPaths(
+            App.appOrder, App.appStates)
+    }
+    orderedPaths := []
+    Loop Main.lv.GetCount() {
+        savePath := Main.lv.GetText(A_Index, 3)
+        if App.appStates.Has(savePath)
+            orderedPaths.Push(savePath)
+    }
+    return orderedPaths
+}
+
 CaptureAppConfigState() {
     state := []
     try {
-        Loop Main.lv.GetCount() {
-            savePath := Main.lv.GetText(A_Index, 3)
+        for savePath in GetCurrentCustomOrderedPaths() {
             if !App.appStates.Has(savePath)
                 continue
             stateObj := App.appStates[savePath]
@@ -601,12 +619,7 @@ CaptureAppConfigState() {
 AppConfigStateOrderMatchesCurrent(state) {
     if Type(state) != "Array"
         return false
-    currentPaths := []
-    Loop Main.lv.GetCount() {
-        path := Main.lv.GetText(A_Index, 3)
-        if App.appStates.Has(path)
-            currentPaths.Push(path)
-    }
+    currentPaths := GetCurrentCustomOrderedPaths()
     if state.Length != currentPaths.Length
         return false
     for index, item in state {
@@ -1139,6 +1152,8 @@ ApplyRestartDecision(path, stateObj, generation, decision) {
         || !stateObj.StopPromptPending
         return false
     stateObj.StopPromptTaskQueued := false
+    if decision == "external-running" || decision == "cancelled"
+        return false
     if decision == "pause" {
         ToggleItemPauseCore([path])
         return true

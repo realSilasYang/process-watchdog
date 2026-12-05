@@ -45,9 +45,25 @@ RunLogWindowSmokeTests() {
         iconResources: IconResourceRegistry(),
         svgRenderer: SvgRenderLibrary(
             A_ScriptDir "\..\..\third_party\resvg\resvg.dll"),
+        uiLanguage: "zh-CN",
+        uiFont: "auto",
+        uiTheme: "dark",
+        uiScale: 100,
+        checkInterval: 2000,
+        retrySequence: "1, 10, 60",
+        runAsAdministrator: false,
+        showAtStartup: false,
+        checkUpdatesOnStartup: false,
+        recursiveBatchImport: true,
+        gracefulStopSeconds: 3,
+        ctrlCWaitSeconds: 2,
+        allowForceTerminate: true,
+        logMaxEntries: 500,
+        logRetentionDays: 30,
+        logDirectory: testRoot,
+        clearLogsOnStartup: false,
         logMessages: [],
-        logRevision: 0,
-        logMaxEntries: 500
+        logRevision: 0
     }
     Loop 80 {
         App.logMessages.Push(Format("{1:02} long diagnostic line {2}",
@@ -61,16 +77,20 @@ RunLogWindowSmokeTests() {
 
     ManagedWindow.ConfigureLifecycle(ManagedWindowLifecycle({
         RestoreInteractions: RestoreHoveredButton,
+        ResetInteractions: ResetWindowButtonInteractions,
         HideTransientWindows: LogWindowSmokeNoop,
         UnregisterControls: UnregisterGuiControls,
         ReleaseIcons: ReleaseWindowIcons
     }, WindowHierarchy))
-    OnMessage(Win32.WM_DRAWITEM, OnDrawRoundedButton)
+    OnMessage(Win32.WM_MEASUREITEM, OnMeasureApplicationControl)
+    OnMessage(Win32.WM_DRAWITEM, OnDrawApplicationControl)
     OnMessage(Win32.WM_SETFOCUS, OnRoundedButtonFocusChanged)
     OnMessage(Win32.WM_KILLFOCUS, OnRoundedButtonFocusChanged)
 
     owner := ""
     logWindowInstance := ""
+    warmLogInstance := ""
+    warmSettingsInstance := ""
     try {
         owner := Gui("", "Log smoke owner")
         owner.Show("Hide w420 h260")
@@ -143,12 +163,89 @@ RunLogWindowSmokeTests() {
         AssertLogWindowSmoke(App.uiInteractions.Buttons.Count == 0
             && App.uiInteractions.TextInputs.Count == 0,
             "日志窗口关闭后仍保留交互注册")
+
+        ; 验证预热驻留模式：预构建不抢焦点或误报打开，重开零重建复用句柄，Shutdown 零残留释放。
+        warmLogInstance := LogWindow(owner)
+        AssertLogWindowSmoke(warmLogInstance.Prewarm()
+            && warmLogInstance.HasWarmGui(owner)
+            && !warmLogInstance.IsOpen(),
+            "预热日志窗口没有进入隐藏驻留态")
+        warmLogHwnd := warmLogInstance.gui.Hwnd
+        warmLogInstance.Show()
+        AssertLogWindowSmoke(warmLogInstance.IsOpen()
+            && warmLogInstance.gui.Hwnd == warmLogHwnd,
+            "预热日志窗口首次打开没有复用预构建句柄")
+        warmLogInstance.Close()
+        AssertLogWindowSmoke(!warmLogInstance.IsOpen()
+            && warmLogInstance.HasWarmGui(owner)
+            && warmLogInstance.gui.Hwnd == warmLogHwnd,
+            "预热日志窗口关闭后没有保留驻留句柄")
+        warmLogInstance.Show()
+        AssertLogWindowSmoke(warmLogInstance.IsOpen()
+            && warmLogInstance.gui.Hwnd == warmLogHwnd,
+            "预热日志窗口二次打开没有复用同一句柄")
+        warmLogInstance.Shutdown()
+        AssertLogWindowSmoke(!warmLogInstance.gui
+            && App.uiInteractions.Buttons.Count == 0
+            && App.uiInteractions.TextInputs.Count == 0,
+            "预热日志窗口彻底关闭后残留了控件或交互注册")
+
+        LocalizationService.Prewarm()
+        WatchdogTaskStatusCache.StoreNone()
+        warmSettingsInstance := SettingsWindow(owner)
+        AssertLogWindowSmoke(warmSettingsInstance.Prewarm()
+            && warmSettingsInstance.HasWarmGui(owner)
+            && !warmSettingsInstance.IsOpen()
+            && DllCall("user32\IsWindowEnabled", "Ptr", owner.Hwnd, "Int"),
+            "预热设置窗口不应处于打开态或禁用上级窗口")
+        AssertLogWindowSmoke(warmSettingsInstance.tabBuilt.Length == 5
+            && warmSettingsInstance.tabBuilt[1]
+            && warmSettingsInstance.tabBuilt[2]
+            && warmSettingsInstance.tabBuilt[3]
+            && warmSettingsInstance.tabBuilt[4]
+            && warmSettingsInstance.tabBuilt[5],
+            "设置窗口预热阶段没有一次性构建全部五个选项卡")
+        AssertLogWindowSmoke(warmSettingsInstance.fontListPopulated
+            && warmSettingsInstance.fontValues.Length > 1,
+            "设置窗口预热阶段没有提前填充系统字体列表")
+        AssertLogWindowSmoke(warmSettingsInstance.taskButton.Text != "…"
+            && warmSettingsInstance.taskButton.Enabled,
+            "设置窗口预热阶段没有同步计划任务缓存状态")
+        warmSettingsHwnd := warmSettingsInstance.gui.Hwnd
+        warmSettingsInstance.Show()
+        AssertLogWindowSmoke(warmSettingsInstance.IsOpen()
+            && warmSettingsInstance.gui.Hwnd == warmSettingsHwnd
+            && !DllCall("user32\IsWindowEnabled", "Ptr", owner.Hwnd, "Int"),
+            "预热设置窗口打开后没有复用句柄并锁定直接上级")
+        AssertLogWindowSmoke(warmSettingsInstance.SwitchTab(2)
+            && warmSettingsInstance.SwitchTab(5),
+            "预热设置窗口选项卡切换失败")
+        warmSettingsInstance.Close()
+        AssertLogWindowSmoke(!warmSettingsInstance.IsOpen()
+            && warmSettingsInstance.HasWarmGui(owner)
+            && DllCall("user32\IsWindowEnabled", "Ptr", owner.Hwnd, "Int"),
+            "预热设置窗口关闭后没有恢复直接上级可用态")
+        warmSettingsInstance.Show()
+        AssertLogWindowSmoke(warmSettingsInstance.IsOpen()
+            && warmSettingsInstance.activeTab == 1
+            && warmSettingsInstance.gui.Hwnd == warmSettingsHwnd,
+            "预热设置窗口再次打开没有回到首页或丢失句柄复用")
+        warmSettingsInstance.Shutdown()
+        AssertLogWindowSmoke(!warmSettingsInstance.gui
+            && App.uiInteractions.Buttons.Count == 0
+            && App.uiInteractions.TextInputs.Count == 0,
+            "预热设置窗口彻底关闭后残留了交互或输入框注册")
     } finally {
+        if warmSettingsInstance
+            try warmSettingsInstance.Shutdown()
+        if warmLogInstance
+            try warmLogInstance.Shutdown()
         if logWindowInstance
             try logWindowInstance.Close()
         if owner
             try owner.Destroy()
-        OnMessage(Win32.WM_DRAWITEM, OnDrawRoundedButton, 0)
+        OnMessage(Win32.WM_MEASUREITEM, OnMeasureApplicationControl, 0)
+        OnMessage(Win32.WM_DRAWITEM, OnDrawApplicationControl, 0)
         OnMessage(Win32.WM_SETFOCUS, OnRoundedButtonFocusChanged, 0)
         OnMessage(Win32.WM_KILLFOCUS, OnRoundedButtonFocusChanged, 0)
         try ShutdownRoundedButtonRenderer()

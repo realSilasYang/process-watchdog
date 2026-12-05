@@ -5,6 +5,8 @@
 ; 不完整输出必须被拒绝，并发扫描也不能复用同一个结果路径。
 
 #Include ..\..\src\Config\IniFieldCodec.ahk
+#Include ..\..\src\Core\GuardTypes.ahk
+#Include ..\..\src\Inspection\ProcessSnapshotIndex.ahk
 #Include ..\..\src\Inspection\FileScanService.ahk
 
 class FileScanTestState {
@@ -392,6 +394,22 @@ RunFileScanServiceTests() {
         AssertFileScan(raceService.Start(rootPath, true, 10, 5)
             == "" && raceService.Stopped && raceService.Workers.Count == 0,
             "关闭期间才启动成功的工作器被登记到已停止服务")
+
+        driveQuoteState := FileScanTestState()
+        driveQuoteService := CreateFileScanTestService(driveQuoteState,
+            rootPath, scriptPath)
+        driveRootJob := driveQuoteService.StartContentMatch("C:\",
+            "C:\moved.exe", expectedContentSize, expectedContentHash, false, 7)
+        parsedWorkerArgs := ProcessSnapshotIndex.ParseCommandLine(
+            driveQuoteState.LastCommand)
+        AssertFileScan(IsObject(driveRootJob)
+            && FileScanService.QuoteArgument("C:\") == '"C:\\"'
+            && parsedWorkerArgs.Length == 10
+            && parsedWorkerArgs[5] == "C:\"
+            && parsedWorkerArgs[6] == "C:\moved.exe"
+            && parsedWorkerArgs[10] == "7",
+            "盘符根目录参数转义错误导致内容扫描命令行参数错位")
+        driveQuoteService.Shutdown()
     } finally {
         if IsObject(service)
             service.Shutdown()

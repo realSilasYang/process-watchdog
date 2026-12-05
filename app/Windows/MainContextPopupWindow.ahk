@@ -24,6 +24,7 @@ class MainContextPopupWindow {
 
     __New(ownerGui) {
         this.OwnerGui := ownerGui
+        this.Surfaces := Map()
         this.Gui := ""
         this.SurfaceSignature := ""
         this.RowButtons := []
@@ -39,9 +40,7 @@ class MainContextPopupWindow {
         this.VisibilityTimer := ObjBindMethod(this, "MonitorVisibility")
         this.PointerDownCallback := ObjBindMethod(this, "OnPointerDown")
         try {
-            templateItems := this.CreateTemplateItems()
-            this.Build(templateItems)
-            this.SurfaceSignature := this.GetSurfaceSignature(templateItems)
+            this.PrebuildTemplates()
         } catch as buildError {
             try this.Dispose()
             throw buildError
@@ -54,10 +53,8 @@ class MainContextPopupWindow {
         ownerFocus := DllCall("user32\GetFocus", "Ptr")
         this.Hide()
         surfaceSignature := this.GetSurfaceSignature(items)
-        if !IsObject(this.Gui) || surfaceSignature != this.SurfaceSignature {
-            this.DestroySurface()
-            this.Build(items)
-            this.SurfaceSignature := surfaceSignature
+        if !this.ActivateCachedSurface(surfaceSignature) {
+            this.BuildAndCacheSurface(items, surfaceSignature)
         }
         this.UpdateSurface(items)
         point := Buffer(8, 0)
@@ -96,14 +93,62 @@ class MainContextPopupWindow {
             return false
         this.Hide()
         this.DestroySurface()
-        templateItems := this.CreateTemplateItems()
-        this.Build(templateItems)
-        this.SurfaceSignature := this.GetSurfaceSignature(templateItems)
+        this.PrebuildTemplates()
         return true
     }
 
-    CreateTemplateItems() {
-        return [
+    PrebuildTemplates() {
+        ; 同时预构建常规项与含批处理输出日志项两套表面，右键切换不同类型对象时零重建。
+        batchItems := this.CreateTemplateItems(true)
+        this.BuildAndCacheSurface(batchItems,
+            this.GetSurfaceSignature(batchItems))
+        standardItems := this.CreateTemplateItems(false)
+        this.BuildAndCacheSurface(standardItems,
+            this.GetSurfaceSignature(standardItems))
+    }
+
+    BuildAndCacheSurface(items, surfaceSignature) {
+        this.Build(items)
+        this.SurfaceSignature := surfaceSignature
+        this.Surfaces[surfaceSignature] := {
+            Gui: this.Gui,
+            RowButtons: this.RowButtons,
+            SwatchButtons: this.SwatchButtons,
+            ColorLabel: this.ColorLabel,
+            ColorLabelIcon: this.ColorLabelIcon,
+            MeasureControl: this.MeasureControl,
+            WindowWidthPx: this.WindowWidthPx,
+            WindowHeightPx: this.WindowHeightPx
+        }
+    }
+
+    ActivateCachedSurface(surfaceSignature) {
+        if !this.Surfaces.Has(surfaceSignature)
+            return false
+        surface := this.Surfaces[surfaceSignature]
+        if !IsObject(surface.Gui)
+            return false
+        try hwnd := surface.Gui.Hwnd
+        catch
+            hwnd := 0
+        if !hwnd || !DllCall("user32\IsWindow", "Ptr", hwnd, "Int") {
+            this.Surfaces.Delete(surfaceSignature)
+            return false
+        }
+        this.Gui := surface.Gui
+        this.SurfaceSignature := surfaceSignature
+        this.RowButtons := surface.RowButtons
+        this.SwatchButtons := surface.SwatchButtons
+        this.ColorLabel := surface.ColorLabel
+        this.ColorLabelIcon := surface.ColorLabelIcon
+        this.MeasureControl := surface.MeasureControl
+        this.WindowWidthPx := surface.WindowWidthPx
+        this.WindowHeightPx := surface.WindowHeightPx
+        return true
+    }
+
+    CreateTemplateItems(batchLogSupported := false) {
+        items := [
             {Text: Tr("🔄 重新启动"), Action: RestartSelectedApp},
             {Text: Tr("⏹️ 结束运行"), Action: EndSelectedApp},
             {Text: Tr("✒️ 编辑完整路径（F2）"),
@@ -114,11 +159,16 @@ class MainContextPopupWindow {
             {Text: Tr("🛡️ 以管理员身份运行"), Check: false,
                 Action: ToggleRunAsAdmin},
             {Text: Tr("🔔 每次恢复前询问"), Check: false,
-                Action: ToggleAskBeforeRestart},
-            {ColorPalette: true, Text: Tr("设置序号圆点"),
-                IconName: "palette.svg", IconColorRole: "ThemeIcon",
-                SelectedColor: "", Action: SetSelectedMainSequenceColor}
+                Action: ToggleAskBeforeRestart}
         ]
+        if batchLogSupported {
+            items.Push({Text: Tr("📄 查看批处理输出日志"),
+                Action: OpenProcessLog})
+        }
+        items.Push({ColorPalette: true, Text: Tr("设置序号圆点"),
+            IconName: "palette.svg", IconColorRole: "ThemeIcon",
+            SelectedColor: "", Action: SetSelectedMainSequenceColor})
+        return items
     }
 
     Build(items) {
@@ -556,8 +606,23 @@ class MainContextPopupWindow {
     }
 
     DestroySurface() {
+        destroyedHwnds := Map()
+        for _, surface in this.Surfaces {
+            if !IsObject(surface.Gui)
+                continue
+            try surfaceHwnd := surface.Gui.Hwnd
+            catch
+                surfaceHwnd := 0
+            if surfaceHwnd && !destroyedHwnds.Has(surfaceHwnd) {
+                destroyedHwnds[surfaceHwnd] := true
+                try UnregisterGuiControls(surfaceHwnd)
+                try UiScaleService.ReleaseWindow(surfaceHwnd)
+                try surface.Gui.Destroy()
+            }
+        }
+        this.Surfaces.Clear()
         popupHwnd := this.GetGuiHwnd()
-        if popupHwnd {
+        if popupHwnd && !destroyedHwnds.Has(popupHwnd) {
             try UnregisterGuiControls(popupHwnd)
             try UiScaleService.ReleaseWindow(popupHwnd)
             try this.Gui.Destroy()

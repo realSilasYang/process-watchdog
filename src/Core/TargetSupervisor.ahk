@@ -50,10 +50,12 @@ class TargetSupervisor {
         this.LastKnownPID := 0
         this.PIDCreationIdentity := ""
         this.PIDImagePath := ""
+        this.PIDProcessName := ""
         this.PIDElevationState := -1
         this.PIDElevationChecked := false
         this.LastKnownPIDCreationIdentity := ""
         this.ResolvedTarget := ""
+        this.ActiveExecutablePath := ""
         this.ShortcutTargetSource := ""
         this.ResolvedTargetManual := false
         this.ShortcutResolveCheckedTicks := 0
@@ -88,6 +90,7 @@ class TargetSupervisor {
         this.ManualStopPID := 0
         this.ManualStopCreationIdentity := ""
         this.StoppedEvidenceTicks := 0
+        this.StoppedEvidenceCreationTime := ""
         this.AskBeforeRestart := false
         this.StopCountSinceGuardReset := 0
         ; 进程级启动基线只记录本次小助手生命周期内的首次确定观测。
@@ -175,6 +178,7 @@ class TargetSupervisor {
         this.ManualStopPID := 0
         this.ManualStopCreationIdentity := ""
         this.StoppedEvidenceTicks := 0
+        this.StoppedEvidenceCreationTime := ""
         this.StopCountSinceGuardReset := 0
     }
 

@@ -5,6 +5,7 @@
 ; 多候选、循环、目标缺失和保存身份冲突时必须保持歧义，不能随意绑定某个 EXE。
 
 #Include ..\..\src\Platform\Win32.ahk
+#Include ..\..\src\Core\GuardTypes.ahk
 #Include ..\..\src\Core\TargetSpecs.ahk
 #Include ..\..\src\Inspection\ProcessSnapshotIndex.ahk
 #Include ..\..\src\Inspection\ShortcutResolver.ahk
@@ -335,6 +336,62 @@ RunShortcutTargetResolverTests() {
                 == ShortcutTargetTestCanonical(serviceLauncher)
             && serviceSource == "快捷方式目标",
             "Session 0 的 MyDock 服务被错误保存为快捷方式真实目标")
+
+        ; 主程序升级短暂退出期间，同目录下的临时升级器、权限助手或伴随模块仍在运行时，
+        ; 快捷方式不得把它们错误学习并覆盖为主程序身份；而 32 位启动器转交 64 位主程序时
+        ; 即使伴随模块同时存活也应唯一定位到同系主程序。
+        companionTemp := serviceRoot "\temp_64.exe"
+        companionUiAccess := serviceRoot "\UiAccess.exe"
+        companionModule := serviceRoot "\Dockmod64.exe"
+        companionPlugin := serviceRoot "\ScreenRound.exe"
+        dock32Launcher := serviceRoot "\dock.exe"
+        dock32Shortcut := testRoot "\MyDockLauncher.lnk"
+        for companionFile in [companionTemp, companionUiAccess,
+            companionModule, companionPlugin, dock32Launcher]
+            FileCopy(A_AhkPath, companionFile, true)
+        FileCreateShortcut(dock32Launcher, dock32Shortcut, serviceRoot)
+        for soleRunningCompanion in [companionTemp, companionUiAccess,
+            companionModule, companionPlugin] {
+            snapshots.Index := ShortcutTargetTestResidentIndex(
+                [soleRunningCompanion])
+            companionResolved := resolver.ResolveEffective(serviceShortcut,
+                true, &companionSource)
+            AssertShortcutTargetResolver(
+                ShortcutTargetTestCanonical(companionResolved)
+                    == ShortcutTargetTestCanonical(serviceLauncher)
+                && companionSource == "快捷方式目标",
+                "主程序退出期间同目录伴随或临时进程劫持了快捷方式身份："
+                    soleRunningCompanion)
+        }
+        snapshots.Index := ShortcutTargetTestResidentIndex([
+            serviceLauncher, companionModule, companionPlugin,
+            companionUiAccess
+        ])
+        handoffResolved := resolver.ResolveEffective(dock32Shortcut, true,
+            &handoffSource)
+        AssertShortcutTargetResolver(
+            ShortcutTargetTestCanonical(handoffResolved)
+                == ShortcutTargetTestCanonical(serviceLauncher)
+            && handoffSource == "安装目录特征",
+            "伴随模块同时运行时未能将启动器快捷方式解析到唯一同系主程序")
+
+        squirrelRoot := testRoot "\squirrel-client"
+        squirrelAppDir := squirrelRoot "\app-1.2.0"
+        squirrelUpdater := squirrelRoot "\Update.exe"
+        squirrelMain := squirrelAppDir "\ClientApp.exe"
+        squirrelShortcut := testRoot "\ClientApp.lnk"
+        DirCreate(squirrelAppDir)
+        FileCopy(A_AhkPath, squirrelUpdater, true)
+        FileCopy(A_AhkPath, squirrelMain, true)
+        FileCreateShortcut(squirrelUpdater, squirrelShortcut, squirrelRoot,
+            "--processStart ClientApp.exe")
+        squirrelResolved := resolver.ResolveEffective(squirrelShortcut, true,
+            &squirrelSource)
+        AssertShortcutTargetResolver(
+            ShortcutTargetTestCanonical(squirrelResolved)
+                == ShortcutTargetTestCanonical(squirrelMain)
+            && squirrelSource == "快捷方式参数",
+            "Squirrel 更新器参数快捷方式没有解析到版本子目录中的真实主程序")
 
         snapshots.Index := ShortcutTargetTestResidentIndex(
             [residentProcess, residentHelper])

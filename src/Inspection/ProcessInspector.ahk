@@ -60,7 +60,7 @@ class ProcessInspector {
         if !processHandle
             return ""
         try {
-            pathBuffer := Buffer(32768 * 2, 0)
+            pathBuffer := Buffer(32768 * 2)
             characterCount := 32767
             if DllCall("kernel32\QueryFullProcessImageNameW", "Ptr",
                 processHandle, "UInt", 0, "Ptr", pathBuffer,
@@ -70,7 +70,7 @@ class ProcessInspector {
             ; 某些升级器或 Qt 程序的进程句柄可以查询，但
             ; QueryFullProcessImageNameW 偶发返回失败。PSAPI 使用同一
             ; 查询权限提供设备路径回退，避免把可确认的目标降级为 Unknown。
-            deviceBuffer := Buffer(32768 * 2, 0)
+            deviceBuffer := Buffer(32768 * 2)
             deviceLength := DllCall("psapi\GetProcessImageFileNameW", "Ptr",
                 processHandle, "Ptr", deviceBuffer, "UInt", 32767, "UInt")
             if deviceLength {
@@ -87,20 +87,29 @@ class ProcessInspector {
 
     ResolveDevicePath(devicePath) {
         devicePath := Trim(String(devicePath))
-        if (devicePath == "" || SubStr(devicePath, 1, 8) != "\Device\")
+        if (devicePath == ""
+            || StrLower(SubStr(devicePath, 1, 8)) != "\device\")
             return devicePath
+        driveMask := DllCall("kernel32\GetLogicalDrives", "UInt")
+        targetBuffer := Buffer(1024 * 2)
+        lowerDevicePath := StrLower(devicePath)
         Loop 26 {
+            if driveMask && !(driveMask & (1 << (A_Index - 1)))
+                continue
             drive := Chr(64 + A_Index) ":"
-            targetBuffer := Buffer(1024 * 2, 0)
             targetLength := DllCall("kernel32\QueryDosDeviceW", "Str", drive,
                 "Ptr", targetBuffer, "UInt", 1024, "UInt")
             if !targetLength
                 continue
-            deviceName := StrGet(targetBuffer, targetLength, "UTF-16")
-            if (devicePath == deviceName)
+            ; QueryDosDeviceW 返回以双 NUL 结尾的多字符串，按负长度上限读取首项设备名。
+            deviceName := StrGet(targetBuffer, -targetLength, "UTF-16")
+            if deviceName == ""
+                continue
+            lowerDeviceName := StrLower(deviceName)
+            if (lowerDevicePath == lowerDeviceName)
                 return drive
-            if (SubStr(devicePath, 1, StrLen(deviceName) + 1)
-                == deviceName "\")
+            if (SubStr(lowerDevicePath, 1, StrLen(lowerDeviceName) + 1)
+                == lowerDeviceName "\")
                 return drive SubStr(devicePath, StrLen(deviceName) + 1)
         }
         return ""

@@ -75,12 +75,8 @@ class DarkTooltipWindow extends ManagedWindow {
             if text == "" && IsSet(Main) {
                 if (control == Main.lv) {
                     hitTestInfo := Buffer(24, 0)
-                    point := Buffer(8)
-                    DllCall("user32\GetCursorPos", "Ptr", point)
-                    DllCall("user32\ScreenToClient", "Ptr", Main.lv.Hwnd,
-                        "Ptr", point)
-                    NumPut("Int", NumGet(point, 0, "Int"), hitTestInfo, 0)
-                    NumPut("Int", NumGet(point, 4, "Int"), hitTestInfo, 4)
+                    NumPut("Int", SignedWord(lParam), hitTestInfo, 0)
+                    NumPut("Int", SignedWord(lParam >> 16), hitTestInfo, 4)
                     result := SendMessage(Win32.LVM_HITTEST, 0,
                         hitTestInfo.Ptr, Main.lv.Hwnd)
                     if (result != -1) {
@@ -143,12 +139,11 @@ class DarkTooltipWindow extends ManagedWindow {
         return text
     }
 
-    Show(text, *) {
-        ; 调用方按项目逐行拼接提示时容易留下末尾换行。DrawText 会把它视为
-        ; 一个额外空行，因此在统一入口裁掉行尾换行，再进行测量和显示。
-        text := RTrim(NormalizeUserVisibleParentheses(text), "`r`n")
-        this.hoverTimer := 0
-        appearance := this.GetPresentationConfig()
+    Prewarm() {
+        return this.EnsureSurface(this.GetPresentationConfig())
+    }
+
+    EnsureSurface(appearance, initialText := "") {
         if this.IsOpen() && this.appearanceKey != appearance.Key {
             this.DestroyGui()
             this.textControl := ""
@@ -163,31 +158,73 @@ class DarkTooltipWindow extends ManagedWindow {
             this.gui.MarginX := appearance.PaddingX
             this.gui.MarginY := appearance.PaddingY
             this.textControl := this.gui.Add("Text", "Background"
-                appearance.Background " c" appearance.Text, text)
+                appearance.Background " c" appearance.Text, initialText)
             this.appearanceKey := appearance.Key
             if (VerCompare(A_OSVersion, "10.0.18362") >= 0) {
                 try DllCall("dwmapi\DwmSetWindowAttribute", "Ptr", this.gui.Hwnd, "Int", 33, "Int*", 2, "Int", 4)
                 try DllCall("dwmapi\DwmSetWindowAttribute", "Ptr", this.gui.Hwnd, "Int", 2, "Int*", 2, "Int", 4)
             }
-        } else {
-            this.textControl.Text := text
+            return true
         }
+        this.textControl.Text := initialText
+        return true
+    }
+
+    Show(text, *) {
+        ; 调用方按项目逐行拼接提示时容易留下末尾换行。DrawText 会把它视为
+        ; 一个额外空行，因此在统一入口裁掉行尾换行，再进行测量和显示。
+        text := RTrim(NormalizeUserVisibleParentheses(text), "`r`n")
+        this.hoverTimer := 0
+        appearance := this.GetPresentationConfig()
+        this.EnsureSurface(appearance, text)
         this.textControl.SetFont("norm s" appearance.FontSize " c"
             appearance.Text, LocalizationService.GetUiFontName())
         ForgetApplicationWindowControls(this.gui)
-        this.ResizeTextControl(text, appearance.MaxTextWidth)
-        point := Buffer(8)
-        DllCall("user32\GetCursorPos", "Ptr", point)
+        sizeInfo := this.ResizeTextControl(text, appearance.MaxTextWidth,
+            appearance.PaddingX, appearance.PaddingY)
+        if !IsObject(sizeInfo)
+            return false
+        point := Buffer(8, 0)
+        if !DllCall("user32\GetCursorPos", "Ptr", point, "Int")
+            return false
         mouseX := NumGet(point, 0, "Int")
         mouseY := NumGet(point, 4, "Int")
-        ShowApplicationWindow(this.gui, "x" (mouseX + appearance.OffsetX)
-            " y" (mouseY + appearance.OffsetY) " NoActivate AutoSize")
+        windowWidthDip := sizeInfo.WidthDip + appearance.PaddingX * 2
+        windowHeightDip := sizeInfo.HeightDip + appearance.PaddingY * 2
+        scaledWidthPx := Max(1, Round(UiScaleService.Scale(windowWidthDip)
+            * sizeInfo.Dpi / 96))
+        scaledHeightPx := Max(1, Round(UiScaleService.Scale(windowHeightDip)
+            * sizeInfo.Dpi / 96))
+        posX := mouseX + appearance.OffsetX
+        posY := mouseY + appearance.OffsetY
+        cursorPointValue := (mouseX & 0xFFFFFFFF) | (mouseY << 32)
+        monitorHandle := DllCall("user32\MonitorFromPoint", "Int64",
+            cursorPointValue, "UInt", 2, "Ptr")
+        if monitorHandle {
+            monitorInfo := Buffer(40, 0)
+            NumPut("UInt", 40, monitorInfo, 0)
+            if DllCall("user32\GetMonitorInfoW", "Ptr", monitorHandle,
+                    "Ptr", monitorInfo.Ptr, "Int") {
+                workLeft := NumGet(monitorInfo, 20, "Int")
+                workTop := NumGet(monitorInfo, 24, "Int")
+                workRight := NumGet(monitorInfo, 28, "Int")
+                workBottom := NumGet(monitorInfo, 32, "Int")
+                if (posX + scaledWidthPx > workRight)
+                    posX := Max(workLeft, workRight - scaledWidthPx)
+                if (posY + scaledHeightPx > workBottom)
+                    posY := Max(workTop, mouseY - scaledHeightPx - 8)
+            }
+        }
+        ShowApplicationWindow(this.gui, "x" posX " y" posY
+            " w" windowWidthDip " h" windowHeightDip " NoActivate")
+        return true
     }
 
-    ResizeTextControl(text, maxTextWidthDip := 440) {
+    ResizeTextControl(text, maxTextWidthDip := 440, paddingX := 12,
+        paddingY := 8) {
         deviceContext := DllCall("user32\GetDC", "Ptr", this.textControl.Hwnd, "Ptr")
         if !deviceContext
-            return
+            return false
         fontHandle := SendMessage(0x0031, 0, 0, this.textControl.Hwnd) ; WM_GETFONT：读取控件实际使用的字体。
         previousFont := fontHandle
             ? DllCall("gdi32\SelectObject", "Ptr", deviceContext, "Ptr", fontHandle, "Ptr") : 0
@@ -198,9 +235,9 @@ class DarkTooltipWindow extends ManagedWindow {
                 dpi := 96
             maxWidthPx := Round(maxTextWidthDip * dpi / 96)
             naturalWidthPx := 1
+            extent := Buffer(8, 0)
             Loop Parse, text, "`n", "`r" {
                 lineText := A_LoopField != "" ? A_LoopField : " "
-                extent := Buffer(8, 0)
                 if DllCall("gdi32\GetTextExtentPoint32W", "Ptr", deviceContext,
                     "Str", lineText, "Int", StrLen(lineText), "Ptr", extent, "Int")
                     naturalWidthPx := Max(naturalWidthPx, NumGet(extent, 0, "Int"))
@@ -211,8 +248,10 @@ class DarkTooltipWindow extends ManagedWindow {
             DllCall("user32\DrawTextW", "Ptr", deviceContext, "Str", text, "Int", -1,
                 "Ptr", measureRect, "UInt", 0x0C50, "Int") ; 只测量排版矩形，并启用自动换行和制表符展开。
             textHeightPx := Max(1, NumGet(measureRect, 12, "Int"))
-            this.textControl.Move(,, Max(1, Ceil(textWidthPx * 96 / dpi)),
-                Max(1, Ceil(textHeightPx * 96 / dpi)))
+            widthDip := Max(1, Ceil(textWidthPx * 96 / dpi))
+            heightDip := Max(1, Ceil(textHeightPx * 96 / dpi))
+            this.textControl.Move(paddingX, paddingY, widthDip, heightDip)
+            return {WidthDip: widthDip, HeightDip: heightDip, Dpi: dpi}
         } finally {
             if previousFont
                 DllCall("gdi32\SelectObject", "Ptr", deviceContext, "Ptr", previousFont, "Ptr")
@@ -242,5 +281,9 @@ class DarkTooltipWindow extends ManagedWindow {
         this.DestroyGui()
         this.textControl := ""
         this.appearanceKey := ""
+    }
+
+    Shutdown(*) {
+        this.Close()
     }
 }

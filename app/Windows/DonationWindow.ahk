@@ -5,9 +5,29 @@
 class DonationWindow extends ManagedWindow {
     __New(mainGui) {
         this.owner := mainGui
+        this.windowWidth := 500
+        this.windowHeight := 300
         this.messageText := ""
         this.qrLabels := []
         this.qrPictures := []
+    }
+
+    Prewarm() {
+        if this.IsOpen() || this.HasWarmGui(this.owner)
+            return true
+        if !IsObject(this.owner)
+            return false
+        if !this.CreateWarmOwnedGui(this.owner, "", Tr("支持开源项目"))
+            return false
+        try {
+            this.BuildWindowContents()
+            ShowApplicationWindow(this.gui,
+                "Hide Center w" this.windowWidth " h" this.windowHeight)
+            return true
+        } catch as prewarmErr {
+            this.Shutdown()
+            throw prewarmErr
+        }
     }
 
     Show(ownerGui := "", *) {
@@ -15,43 +35,57 @@ class DonationWindow extends ManagedWindow {
             return
 
         actualOwner := Type(ownerGui) == "Gui" ? ownerGui : this.owner
+        if this.HasWarmGui(actualOwner) {
+            if !this.ActivateWarmOwnedGui(actualOwner)
+                return
+            ShowApplicationWindow(this.gui,
+                "Center w" this.windowWidth " h" this.windowHeight)
+            return
+        }
+
         if !this.CreateOwnedGui(actualOwner, "", Tr("支持开源项目"))
             return
         try {
-            this.gui.OnEvent("Escape", ObjBindMethod(this, "Close"))
-            this.gui.OnEvent("Close", ObjBindMethod(this, "Close"))
-            InitializeApplicationWindow(this.gui)
-
-            compactLayout := LocalizationService.UsesCompactLayout()
-            windowWidth := compactLayout ? 500 : 680
-            contentMargin := compactLayout ? 34 : 38
-            qrSize := compactLayout ? 180 : 190
-            qrGap := compactLayout ? 36 : 52
-            firstQrX := (windowWidth - qrSize * 2 - qrGap) // 2
-            secondQrX := firstQrX + qrSize + qrGap
-
-            ; 说明文字的真实高度取决于语言、字体和 DPI，不能再用固定高度。
-            ; 先让原生 Text 控件完成换行测量，再以它的实际底边安排二维码。
-            this.messageText := this.gui.Add("Text", "x" contentMargin
-                " y22 w" (windowWidth - contentMargin * 2)
-                " Center BackgroundTrans c"
-                UiThemeService.Color("Text"),
-                Tr("如果小助手为您节省了恢复程序的时间，欢迎通过下方二维码打赏作者！`n请选择扶贫方式（≥Д≤）"))
-            this.messageText.GetPos(, &messageY, , &messageHeight)
-            qrLabelY := messageY + messageHeight + 10
-
-            this.AddQrCode(firstQrX, qrLabelY, qrSize, Tr("微信支付"),
-                "微信个人收款码")
-            this.AddQrCode(secondQrX, qrLabelY, qrSize, Tr("支付宝"),
-                "支付宝个人收款码")
-
-            windowHeight := qrLabelY + 24 + qrSize + 22
+            this.BuildWindowContents()
             ShowApplicationWindow(this.gui,
-                "w" windowWidth " h" windowHeight)
+                "Center w" this.windowWidth " h" this.windowHeight)
         } catch as openErr {
-            this.Close()
+            this.Shutdown()
             throw openErr
         }
+    }
+
+    BuildWindowContents() {
+        this.qrLabels := []
+        this.qrPictures := []
+        this.gui.OnEvent("Escape", ObjBindMethod(this, "Close"))
+        this.gui.OnEvent("Close", ObjBindMethod(this, "Close"))
+        InitializeApplicationWindow(this.gui)
+
+        compactLayout := LocalizationService.UsesCompactLayout()
+        this.windowWidth := compactLayout ? 500 : 680
+        contentMargin := compactLayout ? 34 : 38
+        qrSize := compactLayout ? 180 : 190
+        qrGap := compactLayout ? 36 : 52
+        firstQrX := (this.windowWidth - qrSize * 2 - qrGap) // 2
+        secondQrX := firstQrX + qrSize + qrGap
+
+        ; 说明文字的真实高度取决于语言、字体和 DPI，不能再用固定高度。
+        ; 先让原生 Text 控件完成换行测量，再以它的实际底边安排二维码。
+        this.messageText := this.gui.Add("Text", "x" contentMargin
+            " y22 w" (this.windowWidth - contentMargin * 2)
+            " Center BackgroundTrans c"
+            UiThemeService.Color("Text"),
+            Tr("如果小助手为您节省了恢复程序的时间，欢迎通过下方二维码打赏作者！`n请选择扶贫方式（≥Д≤）"))
+        this.messageText.GetPos(, &messageY, , &messageHeight)
+        qrLabelY := messageY + messageHeight + 10
+
+        this.AddQrCode(firstQrX, qrLabelY, qrSize, Tr("微信支付"),
+            "微信个人收款码")
+        this.AddQrCode(secondQrX, qrLabelY, qrSize, Tr("支付宝"),
+            "支付宝个人收款码")
+
+        this.windowHeight := qrLabelY + 24 + qrSize + 22
     }
 
     AddQrCode(x, y, size, label, assetStem) {
@@ -92,7 +126,15 @@ class DonationWindow extends ManagedWindow {
     }
 
     Close(*) {
-        this.DestroyGui()
+        if this.warmKeepAlive {
+            this.HideWarmGui()
+            return
+        }
+        this.Shutdown()
+    }
+
+    Shutdown(*) {
+        this.DestroyWarmGui()
         this.messageText := ""
         this.qrLabels := []
         this.qrPictures := []

@@ -39,6 +39,10 @@ class HistoryToastWindow {
         return false
     }
 
+    Prewarm() {
+        return this.EnsureCreated()
+    }
+
     EnsureCreated() {
         if this.IsOpen()
             return true
@@ -389,5 +393,9 @@ class HistoryToastWindow {
             try UiScaleService.ReleaseWindow(guiObj.Hwnd)
             try guiObj.Destroy()
         }
+    }
+
+    Shutdown(*) {
+        this.Close()
     }
 }

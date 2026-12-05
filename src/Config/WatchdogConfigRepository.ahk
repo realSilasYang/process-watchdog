@@ -9,8 +9,22 @@ class WatchdogConfigRepository {
         this.Localize := IsObject(localize) ? localize : ""
         this.CommentAliases := Map()
         this.CommentAliases.CaseSense := "On"
-        this.BuildCommentAliases(commentTranslations)
+        this.CommentTranslationsSource := commentTranslations
+        this.CommentAliasesBuilt := false
         this.Writing := false
+    }
+
+    EnsureCommentAliases() {
+        if this.CommentAliasesBuilt
+            return
+        this.CommentAliasesBuilt := true
+        source := this.CommentTranslationsSource
+        this.CommentTranslationsSource := ""
+        if !IsObject(source)
+            return
+        if HasMethod(source, "Call")
+            source := source.Call()
+        this.BuildCommentAliases(source)
     }
 
     BuildCommentAliases(commentTranslations) {
@@ -166,7 +180,8 @@ class WatchdogConfigRepository {
     }
 
     EnsureDocumentation(iniPath) {
-        iniText := FileRead(iniPath, "UTF-16")
+        originalText := FileRead(iniPath, "UTF-16")
+        iniText := originalText
         newline := InStr(iniText, "`r`n") ? "`r`n" : "`n"
         for definition in this.SectionComments() {
             iniText := WatchdogConfigRepository.InsertSectionComment(iniText,
@@ -178,8 +193,7 @@ class WatchdogConfigRepository {
                 definition.Section, definition.Key, definition.Lines, newline,
                 this.KnownCommentLines(definition.Lines))
         }
-        currentText := FileRead(iniPath, "UTF-16")
-        if iniText == currentText
+        if iniText == originalText
             return false
         FileDelete(iniPath)
         FileAppend(iniText, iniPath, "UTF-16")
@@ -196,6 +210,8 @@ class WatchdogConfigRepository {
         linesToRemove := IsObject(knownCommentLines)
             ? knownCommentLines : commentLines
         for line in linesToRemove {
+            if !InStr(iniText, line, true)
+                continue
             linePattern := "m)^\Q" line "\E[ `t]*(?:\r\n|\n|$)"
             iniText := RegExReplace(iniText, linePattern, "")
         }
@@ -220,6 +236,8 @@ class WatchdogConfigRepository {
         linesToRemove := IsObject(knownCommentLines)
             ? knownCommentLines : commentLines
         for line in linesToRemove {
+            if !InStr(iniText, line, true)
+                continue
             linePattern := "m)^\Q" line "\E[ `t]*(?:\r\n|\n|$)"
             iniText := RegExReplace(iniText, linePattern, "")
         }
@@ -318,6 +336,7 @@ class WatchdogConfigRepository {
     }
 
     KnownCommentLines(currentLines) {
+        this.EnsureCommentAliases()
         known := Map()
         known.CaseSense := "On"
         for line in currentLines {

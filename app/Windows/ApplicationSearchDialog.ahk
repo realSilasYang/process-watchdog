@@ -108,6 +108,36 @@ class ApplicationSearchDialog extends ManagedWindow {
         return true
     }
 
+    Prewarm() {
+        this.LoadEverythingLibrary()
+        try this.tooltip.Prewarm()
+        if !IsObject(this.ownerDialog)
+            || !this.ownerDialog.HasOwnProp("gui")
+            || !IsObject(this.ownerDialog.gui)
+            return false
+        if this.IsOpen() || this.HasWarmGui(this.ownerDialog.gui)
+            return true
+        minWidth := UiScaleService.Scale(500)
+        minHeight := UiScaleService.Scale(300)
+        if !this.CreateWarmOwnedGui(this.ownerDialog.gui,
+                "+Resize +MaximizeBox +MinSize" minWidth "x" minHeight,
+                this.GetModeTitle())
+            return false
+        try {
+            this.BuildWindowContents()
+            this.windowWidth := UiScaleService.Scale(700)
+            ShowApplicationWindow(this.gui, "Hide Center w700 h400")
+            this.gui.OnEvent("Size", ObjBindMethod(this, "OnResize"))
+            this.LayoutListHeader(this.windowWidth)
+            this.searchEdit.OnEvent("Change", ObjBindMethod(this,
+                "OnSearchChanged"))
+            return true
+        } catch as prewarmErr {
+            this.DestroySearchUi()
+            throw prewarmErr
+        }
+    }
+
     Show(*) {
         previousMode := this.mode
         this.mode := ApplicationSearchDialog.EverythingSearchMode
@@ -129,11 +159,49 @@ class ApplicationSearchDialog extends ManagedWindow {
             return true
         }
 
+        if this.HasWarmGui(this.ownerDialog.gui) {
+            this.PrepareWarmSession()
+            if !this.ActivateWarmOwnedGui(this.ownerDialog.gui)
+                return false
+            if !this.mouseHandlerRegistered {
+                OnMessage(Win32.WM_MOUSEMOVE, this.mouseHandler)
+                this.mouseHandlerRegistered := true
+            }
+            this.ApplyModeTitle()
+            this.windowWidth := UiScaleService.Scale(700)
+            ShowApplicationWindow(this.gui, "Center w700 h400")
+            this.LayoutListHeader(this.windowWidth)
+            ControlFocus(this.searchEdit)
+            return true
+        }
+
+        minWidth := UiScaleService.Scale(500)
+        minHeight := UiScaleService.Scale(300)
         if !this.CreateOwnedGui(this.ownerDialog.gui,
-                "+Resize +MaximizeBox +MinSize500x300",
+                "+Resize +MaximizeBox +MinSize" minWidth "x" minHeight,
                 this.GetModeTitle())
             return false
         try {
+            this.BuildWindowContents()
+            OnMessage(Win32.WM_MOUSEMOVE, this.mouseHandler)
+            this.mouseHandlerRegistered := true
+
+            this.windowWidth := UiScaleService.Scale(700)
+            ShowApplicationWindow(this.gui, "Center w700 h400")
+            ; 窗口完成初始缩放后再绑定 Size 事件并重排列表列宽，避免首次映射重复缩放控件。
+            this.gui.OnEvent("Size", ObjBindMethod(this, "OnResize"))
+            this.LayoutListHeader(this.windowWidth)
+            ControlFocus(this.searchEdit)
+            this.searchEdit.OnEvent("Change", ObjBindMethod(this,
+                "OnSearchChanged"))
+        } catch as openErr {
+            this.Close()
+            throw openErr
+        }
+        return true
+    }
+
+    BuildWindowContents() {
         InitializeApplicationWindow(this.gui, "s11")
         searchLabelWidth := 24
         this.searchInputX := 20 + searchLabelWidth + 8
@@ -201,23 +269,27 @@ class ApplicationSearchDialog extends ManagedWindow {
         RegisterHoverButton(this.selectButton, UiThemeService.Color("Primary"))
         this.gui.OnEvent("Close", ObjBindMethod(this, "Close"))
         this.gui.OnEvent("Escape", ObjBindMethod(this, "Close"))
-        this.gui.OnEvent("Size", ObjBindMethod(this, "OnResize"))
         this.lv.OnEvent("DoubleClick", ObjBindMethod(this, "Select"))
         RegisterButtonClick(this.selectButton, ObjBindMethod(this, "Select"),
             ButtonFeedbackMode.Dismissive)
-        OnMessage(Win32.WM_MOUSEMOVE, this.mouseHandler)
-        this.mouseHandlerRegistered := true
+    }
 
-        this.windowWidth := 700
-        ShowApplicationWindow(this.gui, "w700 h400")
-        ControlFocus(this.searchEdit)
-        this.searchEdit.OnEvent("Change", ObjBindMethod(this,
-            "OnSearchChanged"))
-        } catch as openErr {
-            this.Close()
-            throw openErr
+    PrepareWarmSession() {
+        try SetTimer(this.searchTimer, 0)
+        if this.searchEdit && this.searchEdit.Value != ""
+            try this.searchEdit.Value := ""
+        if IsObject(this.listHeader)
+            this.listHeader.ClearSort()
+        if this.lv && this.lv.GetCount() {
+            this.lv.Opt("-Redraw")
+            try this.lv.Delete()
+            finally this.lv.Opt("+Redraw")
         }
-        return true
+        this.resultRows := []
+        if this.mode != ApplicationSearchDialog.RunningProcessesMode
+            this.ConfigureResultGroups()
+        this.SetEverythingStatus("")
+        this.everythingUnavailableLogged := false
     }
 
     GetModeTitle() {
@@ -235,36 +307,45 @@ class ApplicationSearchDialog extends ManagedWindow {
     OnResize(GuiObj, MinMax, Width, Height) {
         if (MinMax == -1 || !this.lv)
             return
-        Width := Max(500, Width)
-        Height := Max(300, Height)
+        marginX := UiScaleService.Scale(20)
+        scaledInputX := UiScaleService.Scale(this.searchInputX)
+        selectButtonWidth := UiScaleService.Scale(72)
+        Width := Max(UiScaleService.Scale(500), Width)
+        Height := Max(UiScaleService.Scale(300), Height)
         this.windowWidth := Width
         try this.searchEditBackground.Move(,,
-            Width - this.searchInputX - 20)
-        try this.searchEdit.Move(,, Width - this.searchInputX - 20)
+            Width - scaledInputX - marginX)
+        try this.searchEdit.Move(,, Width - scaledInputX - marginX)
         try MoveAndRefreshResizableText(this.resultStatusText, "", "",
-            Width - 40, "")
+            Width - marginX * 2, "")
         try MoveAndRefreshResizableText(this.everythingDownloadLink, "", "",
-            Width - 40, "")
-        try this.lv.Move(20, 107, Width - 40, Height - 172)
+            Width - marginX * 2, "")
+        try this.lv.Move(marginX, UiScaleService.Scale(107),
+            Width - marginX * 2, Height - UiScaleService.Scale(172))
         this.LayoutListHeader(Width)
-        try this.selectButton.Move(Floor((Width - 72) / 2), Height - 43)
+        try this.selectButton.Move(Floor((Width - selectButtonWidth) / 2),
+            Height - UiScaleService.Scale(43))
     }
 
     LayoutListHeader(windowWidth) {
         if !this.lv || !IsObject(this.listHeader)
             return false
-        listOuterWidth := Max(1, windowWidth - 40)
+        marginX := UiScaleService.Scale(20)
+        listOuterWidth := Max(1, windowWidth - marginX * 2)
         listContentWidth := this.GetListContentWidth(listOuterWidth)
         this.listContentWidth := listContentWidth
-        extensionWidth := LocalizationService.UsesCompactLayout() ? 76 : 104
+        extensionWidth := UiScaleService.Scale(
+            LocalizationService.UsesCompactLayout() ? 76 : 104)
         primaryColumnsWidth := Max(2, listContentWidth - extensionWidth)
         nameWidth := Integer(primaryColumnsWidth * 0.38)
         pathWidth := primaryColumnsWidth - nameWidth
         try {
+            this.listHeader.Height := UiScaleService.Scale(
+                ListViewPseudoHeader.DefaultHeight)
             this.lv.ModifyCol(1, nameWidth)
             this.lv.ModifyCol(2, pathWidth)
             this.lv.ModifyCol(3, extensionWidth " Center")
-            return this.listHeader.SetBounds(20, 75,
+            return this.listHeader.SetBounds(marginX, UiScaleService.Scale(75),
                 [nameWidth, pathWidth, extensionWidth],
                 listOuterWidth)
         } catch {
@@ -289,7 +370,7 @@ class ApplicationSearchDialog extends ManagedWindow {
 
     RefreshListWidthIfChanged() {
         currentWidth := this.GetListContentWidth(
-            Max(1, this.windowWidth - 40))
+            Max(1, this.windowWidth - UiScaleService.Scale(40)))
         if currentWidth == this.listContentWidth
             return false
         return this.LayoutListHeader(this.windowWidth)
@@ -450,8 +531,11 @@ class ApplicationSearchDialog extends ManagedWindow {
             return
         }
         if (hwnd != this.lv.Hwnd) {
-            this.tooltip.Hide()
-            this.hoverRow := 0
+            if (this.hoverRow != 0 || this.tooltip.hoverTimer
+                || this.tooltip.IsOpen()) {
+                this.tooltip.Hide()
+                this.hoverRow := 0
+            }
             return
         }
         point := Buffer(24, 0)
@@ -975,10 +1059,10 @@ class ApplicationSearchDialog extends ManagedWindow {
     FailRunningProcessLoad(failure) {
         this.ResetSearchResults(false)
         this.SetEverythingStatus(Tr("无法读取正在运行的进程。"))
-        failureText := failure is Error
+        errorMessageText := failure is Error
             ? failure.Message : String(failure)
         LogMsg(Tr("无法读取正在运行的进程。") " "
-            TrDiagnostic(failureText))
+            TrDiagnostic(errorMessageText))
     }
 
     CancelRunningProcessLoad() {
@@ -1097,12 +1181,12 @@ class ApplicationSearchDialog extends ManagedWindow {
             discoverySummary := IsObject(startResult)
                 && startResult.HasOwnProp("DiscoverySummary")
                 ? startResult.DiscoverySummary : ""
-            failureText := IsObject(startResult)
+            startupFailureText := IsObject(startResult)
                 && startResult.HasOwnProp("Failure")
                 ? startResult.Failure : ""
             LogMsg(Tr(
                 "本机未找到 Everything 本体；程序搜索需要 Everything 的索引和后台服务，随包 Everything64.dll 只是 IPC 客户端。{1}{2}",
-                failureText != "" ? " " failureText : "",
+                startupFailureText != "" ? " " startupFailureText : "",
                 discoverySummary != "" ? " " discoverySummary : ""))
         }
     }
@@ -1199,6 +1283,53 @@ class ApplicationSearchDialog extends ManagedWindow {
             try OnMessage(Win32.WM_MOUSEMOVE, this.mouseHandler, 0)
             this.mouseHandlerRegistered := false
         }
+        this.tooltip.Hide()
+        if this.warmKeepAlive {
+            hasIcons := this.resultRows.Length > 0
+            if this.lv && this.lv.GetCount() {
+                this.lv.Opt("-Redraw")
+                try this.lv.Delete()
+                finally this.lv.Opt("+Redraw")
+            }
+            if IsObject(this.listHeader)
+                this.listHeader.ClearSort()
+            if hasIcons && this.lv {
+                this.ClearIconCache()
+                oldImageList := this.imageList
+                newImageList := this.CreateImageList()
+                this.imageList := newImageList
+                if newImageList
+                    try this.lv.SetImageList(newImageList, 1)
+                this.RetireImageList(oldImageList)
+            }
+            if this.searchEdit && this.searchEdit.Value != ""
+                try this.searchEdit.Value := ""
+            this.SetEverythingStatus("")
+            this.resultRows := []
+            this.runningProcesses := []
+            this.runningProcessSource := []
+            this.runningProcessPreparationIndex := 0
+            this.runningProcessPreparationSeen := Map()
+            this.runningProcessPreparationSeen.CaseSense := "Off"
+            this.runningProcessPreparationComplete := false
+            this.runningProcessIndex := 0
+            this.hoverRow := 0
+            this.everythingUnavailableLogged := false
+            this.HideWarmGui()
+            return
+        }
+        this.DestroySearchUi()
+    }
+
+    DestroySearchUi() {
+        try SetTimer(this.searchTimer, 0)
+        this.CancelEverythingStartup()
+        this.CancelEverythingResultLoad()
+        this.CancelRunningProcessLoad()
+        if this.mouseHandlerRegistered {
+            try OnMessage(Win32.WM_MOUSEMOVE, this.mouseHandler, 0)
+            this.mouseHandlerRegistered := false
+        }
         this.ClearIconCache()
         imageList := this.imageList
         this.imageList := 0
@@ -1207,7 +1338,7 @@ class ApplicationSearchDialog extends ManagedWindow {
             try this.searchLabelPresenter.Dispose()
         if this.listSelectionPresenter
             try this.listSelectionPresenter.Dispose()
-        this.DestroyGui()
+        this.DestroyWarmGui()
         this.RetireImageList(imageList)
         this.lv := ""
         this.listHeader := ""
@@ -1235,8 +1366,8 @@ class ApplicationSearchDialog extends ManagedWindow {
     }
 
     Shutdown(*) {
-        try this.Close()
-        try this.tooltip.Close()
+        try this.DestroySearchUi()
+        try this.tooltip.Shutdown()
         if this.everythingLib {
             try DllCall("kernel32\FreeLibrary", "Ptr", this.everythingLib)
             this.everythingLib := 0

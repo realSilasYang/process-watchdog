@@ -16,6 +16,7 @@ class SvgStatusBarPresenter {
         this.textColorRole := textColorRole
         this.backgroundColorRole := backgroundColorRole
         this.items := []
+        this.lastRenderKey := ""
         this.svgSnapshots := Map()
         this.PruneInvalidPresenters()
         SvgStatusBarPresenter.Presenters[this.hwnd] := this
@@ -26,6 +27,7 @@ class SvgStatusBarPresenter {
             && SvgStatusBarPresenter.Presenters[this.hwnd] == this
             SvgStatusBarPresenter.Presenters.Delete(this.hwnd)
         this.items := []
+        this.lastRenderKey := ""
         this.svgSnapshots.Clear()
         this.ctrl := ""
         this.hwnd := 0
@@ -55,7 +57,21 @@ class SvgStatusBarPresenter {
     }
 
     SetItems(items, accessibleText := "") {
-        this.items := IsObject(items) ? items : []
+        normalizedItems := IsObject(items) ? items : []
+        this.items := normalizedItems
+        renderKey := UiThemeService.GetActualTheme() Chr(31)
+            . LocalizationService.GetLanguageSystemUiFontName() Chr(31)
+            . UiScaleService.GetRequested() Chr(31) . accessibleText
+        for item in normalizedItems {
+            renderKey .= Chr(30)
+                . (item.HasOwnProp("Text") ? item.Text : "") Chr(31)
+                . (item.HasOwnProp("IconPath") ? item.IconPath : "") Chr(31)
+                . (item.HasOwnProp("IconColorRole") ? item.IconColorRole : "") Chr(31)
+                . (item.HasOwnProp("SeparatorBefore") && item.SeparatorBefore ? "1" : "0")
+        }
+        if renderKey == this.lastRenderKey
+            return
+        this.lastRenderKey := renderKey
         try this.ctrl.Text := accessibleText
         this.Redraw()
     }
@@ -291,6 +307,9 @@ OnDrawApplicationControl(wParam, lParam, msg, hwnd) {
     menuResult := ContextMenuPresenter.HandleDraw(lParam)
     if menuResult != ""
         return menuResult
+    comboResult := DarkComboBoxListThemeRegistry.HandleDrawItem(lParam)
+    if comboResult != ""
+        return comboResult
     roundedResult := OnDrawRoundedButton(wParam, lParam, msg, hwnd)
     if roundedResult != ""
         return roundedResult

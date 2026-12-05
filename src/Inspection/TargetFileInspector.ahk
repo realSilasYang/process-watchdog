@@ -4,6 +4,33 @@ class TargetFileInspector {
     static ContentHashAlgorithm := "SHA256"
     static ContentHashLength := 32
     static ContentReadBufferSize := 1024 * 1024
+    static ContentHashCacheMaxEntries := 512
+    static ContentHashCache := TargetFileInspector.CreateContentHashCache()
+    static SharedAlgorithmHandle := 0
+    static SharedHashObjectLength := 0
+
+    static CreateContentHashCache() {
+        cache := Map()
+        cache.CaseSense := "Off"
+        return cache
+    }
+
+    static ReadHighResFileStamp(path, &fileSize := 0) {
+        fileSize := 0
+        attrData := Buffer(36, 0)
+        if !DllCall("kernel32\GetFileAttributesExW", "WStr", path,
+                "Int", 0, "Ptr", attrData.Ptr, "Int")
+            return ""
+        attributes := NumGet(attrData, 0, "UInt")
+        if (attributes == 0xFFFFFFFF) || (attributes & 0x10)
+            return ""
+        sizeHigh := NumGet(attrData, 28, "UInt")
+        sizeLow := NumGet(attrData, 32, "UInt")
+        fileSize := (sizeHigh << 32) | sizeLow
+        writeLow := NumGet(attrData, 20, "UInt")
+        writeHigh := NumGet(attrData, 24, "UInt")
+        return Format("{:08X}{:08X}", writeHigh, writeLow)
+    }
 
     __New(callbacks) {
         this.Callbacks := callbacks
@@ -13,6 +40,12 @@ class TargetFileInspector {
         if !this.Callbacks.IsSupportedTarget.Call(path)
             return "MISSING"
         path := this.Callbacks.GetSubjectPath.Call(path)
+        ; 优先用单次无句柄属性查询同时读取字节大小与 100ns 修改时间，失败时再退回句柄读取。
+        fastSize := 0
+        fastWriteStamp := TargetFileInspector.ReadHighResFileStamp(path,
+            &fastSize)
+        if fastWriteStamp != ""
+            return fastSize "|" fastWriteStamp
         if !FileExist(path) || DirExist(path)
             return "MISSING"
         try fileSize := FileGetSize(path)
@@ -124,25 +157,49 @@ class TargetFileInspector {
         return signature.Available ? signature.ContentHash : ""
     }
 
-    static ComputeContentHash(path) {
-        if !FileExist(path) || DirExist(path)
-            return ""
+    static EnsureAlgorithmProvider(&objectLength := 0) {
+        if this.SharedAlgorithmHandle && this.SharedHashObjectLength > 0 {
+            objectLength := this.SharedHashObjectLength
+            return this.SharedAlgorithmHandle
+        }
         algorithmHandle := 0
+        status := DllCall("bcrypt\BCryptOpenAlgorithmProvider",
+            "Ptr*", &algorithmHandle, "WStr",
+            this.ContentHashAlgorithm, "Ptr", 0, "UInt", 0, "Int")
+        if status != 0 || !algorithmHandle
+            return 0
+        resolvedObjectLength := this.GetBCryptUIntProperty(
+            algorithmHandle, "ObjectLength")
+        hashLength := this.GetBCryptUIntProperty(
+            algorithmHandle, "HashDigestLength")
+        if resolvedObjectLength <= 0 || hashLength != this.ContentHashLength {
+            DllCall("bcrypt\BCryptCloseAlgorithmProvider", "Ptr",
+                algorithmHandle, "UInt", 0)
+            return 0
+        }
+        this.SharedAlgorithmHandle := algorithmHandle
+        this.SharedHashObjectLength := resolvedObjectLength
+        objectLength := resolvedObjectLength
+        return algorithmHandle
+    }
+
+    static ComputeContentHash(path) {
+        beforeSize := 0
+        beforeStamp := this.ReadHighResFileStamp(path, &beforeSize)
+        cacheKey := ""
+        if beforeStamp != "" {
+            cacheKey := path "|" beforeSize "|" beforeStamp
+            if this.ContentHashCache.Has(cacheKey)
+                return this.ContentHashCache[cacheKey]
+        } else if !FileExist(path) || DirExist(path) {
+            return ""
+        }
         hashHandle := 0
         fileHandle := 0
         try {
-            status := DllCall("bcrypt\BCryptOpenAlgorithmProvider",
-                "Ptr*", &algorithmHandle, "WStr",
-                TargetFileInspector.ContentHashAlgorithm, "Ptr", 0,
-                "UInt", 0, "Int")
-            if status != 0 || !algorithmHandle
-                return ""
-            objectLength := TargetFileInspector.GetBCryptUIntProperty(
-                algorithmHandle, "ObjectLength")
-            hashLength := TargetFileInspector.GetBCryptUIntProperty(
-                algorithmHandle, "HashDigestLength")
-            if objectLength <= 0
-                || hashLength != TargetFileInspector.ContentHashLength
+            objectLength := 0
+            algorithmHandle := this.EnsureAlgorithmProvider(&objectLength)
+            if !algorithmHandle || objectLength <= 0
                 return ""
             hashObject := Buffer(objectLength, 0)
             status := DllCall("bcrypt\BCryptCreateHash", "Ptr",
@@ -158,8 +215,7 @@ class TargetFileInspector {
                 "Ptr")
             if !fileHandle || fileHandle == -1
                 return ""
-            readBuffer := Buffer(TargetFileInspector.ContentReadBufferSize,
-                0)
+            readBuffer := Buffer(TargetFileInspector.ContentReadBufferSize)
             loop {
                 bytesRead := 0
                 if !DllCall("kernel32\ReadFile", "Ptr", fileHandle,
@@ -174,7 +230,7 @@ class TargetFileInspector {
                 if status != 0
                     return ""
             }
-            digest := Buffer(hashLength, 0)
+            digest := Buffer(this.ContentHashLength, 0)
             status := DllCall("bcrypt\BCryptFinishHash", "Ptr",
                 hashHandle, "Ptr", digest.Ptr, "UInt", digest.Size,
                 "UInt", 0, "Int")
@@ -184,6 +240,16 @@ class TargetFileInspector {
             Loop digest.Size
                 result .= Format("{:02X}", NumGet(digest, A_Index - 1,
                     "UChar"))
+            if cacheKey != "" {
+                afterSize := 0
+                afterStamp := this.ReadHighResFileStamp(path, &afterSize)
+                if afterStamp == beforeStamp && afterSize == beforeSize {
+                    if this.ContentHashCache.Count
+                            >= this.ContentHashCacheMaxEntries
+                        this.ContentHashCache.Clear()
+                    this.ContentHashCache[cacheKey] := result
+                }
+            }
             return result
         } catch {
             return ""
@@ -192,9 +258,6 @@ class TargetFileInspector {
                 DllCall("kernel32\CloseHandle", "Ptr", fileHandle)
             if hashHandle
                 DllCall("bcrypt\BCryptDestroyHash", "Ptr", hashHandle)
-            if algorithmHandle
-                DllCall("bcrypt\BCryptCloseAlgorithmProvider", "Ptr",
-                    algorithmHandle, "UInt", 0)
         }
     }
 

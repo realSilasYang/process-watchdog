@@ -116,12 +116,10 @@ UpdateStatsUI() {
 }
 
 EnsureMainStatusBarMinimumWidth() {
+    static lastSignature := ""
     if !IsSet(Main) || !IsObject(Main.gui)
         || !Main.HasOwnProp("statsPresenter")
         || !IsObject(Main.statsPresenter)
-        return false
-    footerWidth := Main.statsPresenter.GetMinimumWidthDip()
-    if footerWidth <= 0
         return false
     if !Main.gui.Hwnd
         return true
@@ -133,6 +131,16 @@ EnsureMainStatusBarMinimumWidth() {
             "Int") || DllCall("user32\IsZoomed", "Ptr", Main.gui.Hwnd,
             "Int")
         return true
+    presenterKey := Main.statsPresenter.HasOwnProp("lastRenderKey")
+        ? Main.statsPresenter.lastRenderKey : ""
+    currentSignature := presenterKey != ""
+        ? Main.gui.Hwnd "|" UiScaleService.GetRequested() "|" presenterKey
+        : ""
+    if currentSignature != "" && currentSignature == lastSignature
+        return true
+    footerWidth := Main.statsPresenter.GetMinimumWidthDip()
+    if footerWidth <= 0
+        return false
     ; 运行中只更新原生最小约束，不主动 Show 扩大窗口。状态栏绘制会在
     ; 客户区不足时裁切文本；异步统计刷新不得覆盖用户刚调整的窗口尺寸。
     minimumWidth := Max(UiScaleService.Scale(
@@ -140,6 +148,7 @@ EnsureMainStatusBarMinimumWidth() {
         footerWidth + UiScaleService.Scale(20))
     minimumHeight := UiScaleService.Scale(300)
     try Main.gui.Opt("+MinSize" minimumWidth "x" minimumHeight)
+    lastSignature := currentSignature
     return true
 }
 
