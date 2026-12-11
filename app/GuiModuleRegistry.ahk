@@ -222,9 +222,206 @@ ShutdownApplicationResources(*) {
 
 OnManagedWindowSystemCommand(wParam, lParam, msg, hwnd) {
     command := wParam & 0xFFF0
-    if (command == Win32.SC_MINIMIZE
-        && WindowHierarchy.MinimizeChildIndependently(hwnd))
-        return 0
-    if (command == Win32.SC_RESTORE || command == Win32.SC_MAXIMIZE)
+    if (command == Win32.SC_MINIMIZE) {
+        ; 独立最小化会先隐藏窗口以重建任务栏按钮，DWM 因此丢失最后一帧，
+        ; 任务栏缩略图和预览只剩白色占位。隐藏前截取窗口画面作为图标化预览。
+        captured := WindowHierarchy.FindOwnerHwnd(hwnd)
+            && IconicWindowPreview.Capture(hwnd)
+        if WindowHierarchy.MinimizeChildIndependently(hwnd)
+            return 0
+        if captured
+            IconicWindowPreview.Release(hwnd)
+    }
+    if (command == Win32.SC_RESTORE || command == Win32.SC_MAXIMIZE) {
+        IconicWindowPreview.Release(hwnd)
         WindowHierarchy.PrepareChildRestore(hwnd)
+    }
+}
+
+; 已最小化下级窗口的任务栏缩略图与悬停预览。
+; 预览位图在最小化前由 PrintWindow 截取，窗口恢复、关闭或已不再处于最小化
+; 状态时立即释放并关闭图标化表示，让 DWM 恢复实时缩略图。
+class IconicWindowPreview {
+    static Entries := Map()
+    static MessagesRegistered := false
+
+    static Capture(hwnd) {
+        this.Prune()
+        this.Release(hwnd)
+        if !hwnd || !DllCall("user32\IsWindowVisible", "Ptr", hwnd, "Int")
+            || DllCall("user32\IsIconic", "Ptr", hwnd, "Int")
+            return false
+        if !RoundedButtonRenderer.EnsureStarted()
+            return false
+        rect := Buffer(16, 0)
+        if !DllCall("user32\GetWindowRect", "Ptr", hwnd, "Ptr", rect, "Int")
+            return false
+        width := NumGet(rect, 8, "Int") - NumGet(rect, 0, "Int")
+        height := NumGet(rect, 12, "Int") - NumGet(rect, 4, "Int")
+        if width <= 0 || height <= 0
+            return false
+        bitmap := 0
+        screenDc := DllCall("user32\GetDC", "Ptr", 0, "Ptr")
+        memDc := screenDc
+            ? DllCall("gdi32\CreateCompatibleDC", "Ptr", screenDc, "Ptr") : 0
+        dib := 0
+        try {
+            if !memDc
+                return false
+            info := Buffer(40, 0)
+            NumPut("UInt", 40, info, 0)
+            NumPut("Int", width, info, 4)
+            NumPut("Int", -height, info, 8)
+            NumPut("UShort", 1, info, 12)
+            NumPut("UShort", 32, info, 14)
+            bits := 0
+            dib := DllCall("gdi32\CreateDIBSection", "Ptr", memDc, "Ptr", info,
+                "UInt", 0, "Ptr*", &bits, "Ptr", 0, "UInt", 0, "Ptr")
+            if !dib
+                return false
+            previous := DllCall("gdi32\SelectObject", "Ptr", memDc,
+                "Ptr", dib, "Ptr")
+            ; 完整内容模式同时截取 DWM 绘制的深色标题栏与窗口正文。
+            printed := DllCall("user32\PrintWindow", "Ptr", hwnd,
+                "Ptr", memDc, "UInt", 2, "Int")
+            DllCall("gdi32\SelectObject", "Ptr", memDc, "Ptr", previous, "Ptr")
+            if !printed
+                return false
+            ; GDI 截图的 Alpha 通道为 0；按 32 位 RGB 读入后整体视为不透明。
+            if DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "Ptr", dib,
+                "Ptr", 0, "Ptr*", &bitmap, "Int") || !bitmap {
+                bitmap := 0
+                return false
+            }
+        } finally {
+            if dib
+                DllCall("gdi32\DeleteObject", "Ptr", dib)
+            if memDc
+                DllCall("gdi32\DeleteDC", "Ptr", memDc)
+            if screenDc
+                DllCall("user32\ReleaseDC", "Ptr", 0, "Ptr", screenDc)
+        }
+        this.Entries[hwnd] := {Bitmap: bitmap, Width: width, Height: height}
+        this.EnsureMessages()
+        this.SetIconicRepresentation(hwnd, true)
+        DllCall("dwmapi\DwmInvalidateIconicBitmaps", "Ptr", hwnd, "Int")
+        return true
+    }
+
+    static Release(hwnd) {
+        if !hwnd || !this.Entries.Has(hwnd)
+            return false
+        entry := this.Entries.Delete(hwnd)
+        try DllCall("gdiplus\GdipDisposeImage", "Ptr", entry.Bitmap)
+        if DllCall("user32\IsWindow", "Ptr", hwnd, "Int")
+            this.SetIconicRepresentation(hwnd, false)
+        return true
+    }
+
+    static Prune() {
+        staleWindows := []
+        for hwnd in this.Entries {
+            if !DllCall("user32\IsWindow", "Ptr", hwnd, "Int")
+                staleWindows.Push(hwnd)
+        }
+        for hwnd in staleWindows
+            this.Release(hwnd)
+    }
+
+    static SetIconicRepresentation(hwnd, enabled) {
+        value := enabled ? 1 : 0
+        ; 10：窗口自行提供图标化位图；7：强制 DWM 使用图标化表示。
+        DllCall("dwmapi\DwmSetWindowAttribute", "Ptr", hwnd, "UInt", 10,
+            "Int*", value, "UInt", 4, "Int")
+        DllCall("dwmapi\DwmSetWindowAttribute", "Ptr", hwnd, "UInt", 7,
+            "Int*", value, "UInt", 4, "Int")
+    }
+
+    static EnsureMessages() {
+        if this.MessagesRegistered
+            return
+        OnMessage(0x0323, ObjBindMethod(this, "OnThumbnailRequest"))
+        OnMessage(0x0326, ObjBindMethod(this, "OnLivePreviewRequest"))
+        this.MessagesRegistered := true
+    }
+
+    static GetIconicEntry(hwnd) {
+        if !this.Entries.Has(hwnd)
+            return ""
+        ; 通过其他途径恢复的窗口不应继续显示过期截图。
+        if !DllCall("user32\IsIconic", "Ptr", hwnd, "Int") {
+            this.Release(hwnd)
+            return ""
+        }
+        return this.Entries[hwnd]
+    }
+
+    static OnThumbnailRequest(wParam, lParam, msg, hwnd) {
+        entry := this.GetIconicEntry(hwnd)
+        if !IsObject(entry)
+            return
+        maxWidth := (lParam >> 16) & 0xFFFF
+        maxHeight := lParam & 0xFFFF
+        if maxWidth <= 0 || maxHeight <= 0
+            return 0
+        scale := Min(maxWidth / entry.Width, maxHeight / entry.Height, 1)
+        hbitmap := this.CreateScaledHBitmap(entry.Bitmap,
+            Max(1, Floor(entry.Width * scale)),
+            Max(1, Floor(entry.Height * scale)))
+        if hbitmap {
+            DllCall("dwmapi\DwmSetIconicThumbnail", "Ptr", hwnd,
+                "Ptr", hbitmap, "UInt", 0, "Int")
+            DllCall("gdi32\DeleteObject", "Ptr", hbitmap)
+        }
+        return 0
+    }
+
+    static OnLivePreviewRequest(wParam, lParam, msg, hwnd) {
+        entry := this.GetIconicEntry(hwnd)
+        if !IsObject(entry)
+            return
+        hbitmap := 0
+        if !DllCall("gdiplus\GdipCreateHBITMAPFromBitmap", "Ptr", entry.Bitmap,
+            "Ptr*", &hbitmap, "UInt", 0xFF000000, "Int") && hbitmap {
+            DllCall("dwmapi\DwmSetIconicLivePreviewBitmap", "Ptr", hwnd,
+                "Ptr", hbitmap, "Ptr", 0, "UInt", 0, "Int")
+            DllCall("gdi32\DeleteObject", "Ptr", hbitmap)
+        }
+        return 0
+    }
+
+    static CreateScaledHBitmap(source, width, height) {
+        scaled := 0
+        graphics := 0
+        try {
+            ; 32 位预乘 ARGB 画布，供 DWM 按完整不透明缩略图显示。
+            if DllCall("gdiplus\GdipCreateBitmapFromScan0", "Int", width,
+                "Int", height, "Int", 0, "Int", 0x26200A, "Ptr", 0,
+                "Ptr*", &scaled, "Int") || !scaled
+                return 0
+            if DllCall("gdiplus\GdipGetImageGraphicsContext", "Ptr", scaled,
+                "Ptr*", &graphics, "Int") || !graphics
+                return 0
+            DllCall("gdiplus\GdipSetInterpolationMode", "Ptr", graphics,
+                "Int", 7)
+            DllCall("gdiplus\GdipSetPixelOffsetMode", "Ptr", graphics,
+                "Int", 2)
+            if DllCall("gdiplus\GdipDrawImageRectI", "Ptr", graphics,
+                "Ptr", source, "Int", 0, "Int", 0, "Int", width,
+                "Int", height, "Int")
+                return 0
+            DllCall("gdiplus\GdipDeleteGraphics", "Ptr", graphics)
+            graphics := 0
+            hbitmap := 0
+            if DllCall("gdiplus\GdipCreateHBITMAPFromBitmap", "Ptr", scaled,
+                "Ptr*", &hbitmap, "UInt", 0xFF000000, "Int")
+                return 0
+            return hbitmap
+        } finally {
+            if graphics
+                DllCall("gdiplus\GdipDeleteGraphics", "Ptr", graphics)
+            if scaled
+                DllCall("gdiplus\GdipDisposeImage", "Ptr", scaled)
+        }
+    }
 }

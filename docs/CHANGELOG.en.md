@@ -7,6 +7,24 @@ categories based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## 🚧 [Unreleased]
 
+## 🎉 Version [2.1.9] - 2026-12-11
+
+### 🚀 Improved
+
+- **Minimizable event alert window**: Added a minimize button to the "Ask before every recovery" event alert dialog; while minimized it appears independently on the taskbar and temporarily unlocks the main window, restoring ownership and topmost state when restored while still auto-closing if the target resumes running.
+
+### 🐛 Fixed
+
+- **Event alert window failing to appear on top**: Enabled always-on-top for the event alert dialog and explicitly raises it to the topmost Z-order without stealing keyboard focus from active applications, preventing it from opening behind foreground windows.
+- **White taskbar and hover preview for minimized child dialogs**: Captures the full window appearance (including its dark title bar and content) before temporarily hiding an independently minimized child window for taskbar promotion, keeping dark taskbar thumbnails and live hover previews intact and releasing the snapshot upon restore or close.
+
+### 📦 Release Assets
+
+- **`fonts.zip` (optional font package):** Provides preferred and fallback fonts that must be installed into Windows first; it is not required to run the application.
+- **`process-watchdog-2.1.9-source.zip` (complete source edition):** Includes the AHK source, modules, tests, and documentation without fonts; intended for review, development, or source execution and requires AutoHotkey v2 x64 locally.
+- **`process-watchdog-2.1.9-windows-x64.zip` (complete portable edition, recommended):** Includes the EXE, documentation, licenses, and required runtime resources without fonts; requires no AutoHotkey installation and is intended for long-term use after full extraction.
+- **Everything ([official latest version](https://www.voidtools.com/downloads/)):** Provides the index and background service used by application search; the bundled `Everything64.dll` is only an IPC client and cannot replace Everything itself.
+
 ## 🎉 Version [2.1.8] - 2026-12-05
 
 This release focuses on **instant UI responsiveness, universal recognition after external program upgrades or restarts, and dark-mode ComboBox polish**.
@@ -780,7 +798,8 @@ This release focuses on **instant UI responsiveness, universal recognition after
   for transient temporary-file locks. Tests report protocol, actual files, and
   cleanup failures separately.
 
-[Unreleased]: https://github.com/realSilasYang/process-watchdog/compare/v2.1.8...HEAD
+[Unreleased]: https://github.com/realSilasYang/process-watchdog/compare/v2.1.9...HEAD
+[2.1.9]: https://github.com/realSilasYang/process-watchdog/releases/tag/v2.1.9
 [2.1.8]: https://github.com/realSilasYang/process-watchdog/releases/tag/v2.1.8
 [2.1.7]: https://github.com/realSilasYang/process-watchdog/releases/tag/v2.1.7
 [2.1.6]: https://github.com/realSilasYang/process-watchdog/releases/tag/v2.1.6
