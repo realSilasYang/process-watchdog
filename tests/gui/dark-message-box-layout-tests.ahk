@@ -52,6 +52,12 @@ class ButtonFeedbackMode {
     static Dismissive := 0
 }
 
+class IconicWindowPreview {
+    static Release(*) {
+        return false
+    }
+}
+
 Tr(text, values*) {
     return values.Length ? Format(text, values*) : text
 }
@@ -188,6 +194,15 @@ InspectDarkMessageBox(dialogHwnd, message, mode) {
             "事件提醒按钮组没有水平居中于窗口：left="
                 firstChoiceClientRect.Left " right="
                 lastChoiceClientRect.Right " client=" clientWidth)
+        ; 事件提醒由后台触发，必须置顶且可最小化，但不提供最大化。
+        dialogStyle := DllCall("user32\GetWindowLongPtrW", "Ptr", dialogHwnd,
+            "Int", -16, "Ptr")
+        dialogExStyle := DllCall("user32\GetWindowLongPtrW", "Ptr", dialogHwnd,
+            "Int", -20, "Ptr")
+        AssertDarkMessageBox(dialogExStyle & 0x8, "事件提醒窗口没有置顶")
+        AssertDarkMessageBox(dialogStyle & 0x20000, "事件提醒窗口缺少最小化按钮")
+        AssertDarkMessageBox(!(dialogStyle & 0x10000),
+            "事件提醒窗口不应提供最大化按钮")
         firstChoiceRect := Buffer(16, 0)
         AssertDarkMessageBox(DllCall("user32\GetWindowRect",
             "Ptr", controls["立即恢复"], "Ptr", firstChoiceRect, "Int"),

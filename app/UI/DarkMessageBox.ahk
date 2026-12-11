@@ -9,6 +9,7 @@ CloseDarkMsgBox(mb, ownerLease, &closed) {
     closeContext := ""
     try closeContext := WindowHierarchy.Release(ownerLease)
     try {
+        try IconicWindowPreview.Release(mb.Hwnd)
         try UnregisterGuiControls(mb.Hwnd)
         try ReleaseApplicationWindowScale(mb.Hwnd)
         try mb.Destroy()
@@ -49,7 +50,7 @@ CalculateDarkDialogLayout(windowWidth, messageHeight, buttonWidths,
     }
 }
 
-PresentDarkDialogWindow(mb, options) {
+PresentDarkDialogWindow(mb, options, raiseToTopmost := false) {
     mbHwnd := mb.Hwnd
     scaledOptions := ScaleApplicationShowOptions(options)
     cloakValue := 1
@@ -65,6 +66,13 @@ PresentDarkDialogWindow(mb, options) {
                 "Int", 13, "Int*", uncloakValue, "Int", 4, "Int")
         }
     }
+    ; 后台事件弹窗不能依赖前台激活：其他进程持有前台时 Windows 会拒绝激活，
+    ; 带 Owner 的窗口只会排在所有者之上而被前台程序遮住。显式置于置顶层最上方，
+    ; 且不抢键盘焦点，避免用户在其他程序中输入时误触默认按钮。
+    if raiseToTopmost
+        DllCall("user32\SetWindowPos", "Ptr", mbHwnd, "Ptr", -1,
+            "Int", 0, "Int", 0, "Int", 0, "Int", 0,
+            "UInt", 0x0053, "Int") ; 不改尺寸位置、不激活并保持显示
     DllCall("user32\SetActiveWindow", "Ptr", mbHwnd, "Ptr")
     foreground := DllCall("user32\GetForegroundWindow", "Ptr")
     foregroundPid := 0
@@ -254,7 +262,9 @@ ShowDarkChoiceBox(Message, Title, choices, ownerGui := "",
         return ""
     Message := NormalizeUserVisibleParentheses(Message)
     Title := NormalizeUserVisibleParentheses(Title)
-    mb := Gui("-MinimizeBox -MaximizeBox", Title)
+    ; 事件提醒由后台守护触发，需要始终置顶；最小化由窗口层级管理器接管，
+    ; 期间解除模态并提供任务栏按钮，恢复时重建所有者关系。
+    mb := Gui("+MinimizeBox -MaximizeBox +AlwaysOnTop", Title)
     try RestoreHoveredButton()
     if IsSet(GuiModules)
         try GuiModules.HideTransientWindows()
@@ -317,7 +327,7 @@ ShowDarkChoiceBox(Message, Title, choices, ownerGui := "",
         mb.OnEvent("Close", closeAction)
         mb.OnEvent("Escape", closeAction)
         mbHwnd := mb.Hwnd
-        PresentDarkDialogWindow(mb, "w520 h" layout.WindowHeight)
+        PresentDarkDialogWindow(mb, "w520 h" layout.WindowHeight, true)
         ; 缩放会替换各控件字体并触发窗口重绘；立即和延迟各提交一次 owner-draw，
         ; 避免事件提醒首帧只有按钮表面而遗漏文字层。
         RefreshDarkChoiceButtons(choiceButtons, mbHwnd)
