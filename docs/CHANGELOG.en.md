@@ -7,7 +7,7 @@ categories based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## 🚧 [Unreleased]
 
-## 🎉 Version [2.1.9] - 2026-12-11
+## 🎉 Version [2.1.9] - 2026-12-17
 
 ### 🚀 Improved
 
@@ -17,6 +17,8 @@ categories based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **Event alert window failing to appear on top**: Enabled always-on-top for the event alert dialog and explicitly raises it to the topmost Z-order without stealing keyboard focus from active applications, preventing it from opening behind foreground windows.
 - **White taskbar and hover preview for minimized child dialogs**: Captures the full window appearance (including its dark title bar and content) before temporarily hiding an independently minimized child window for taskbar promotion, keeping dark taskbar thumbnails and live hover previews intact and releasing the snapshot upon restore or close.
+- **Process probe and recovery prompt refresh:** Supplements missing snapshot image paths with native process inspection and verifies candidates against process creation identity and stop evidence; monitoring reuses an active snapshot request while a prompt waits instead of repeatedly interrupting it.
+- **Monitoring during recovery prompts:** Defers the recovery choice window until the monitor releases its work gate, allowing polling to continue and dismissing the prompt automatically after the target resumes.
 
 ### 📦 Release Assets
 

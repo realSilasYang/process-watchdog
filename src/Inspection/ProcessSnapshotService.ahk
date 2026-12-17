@@ -400,6 +400,20 @@ class ProcessSnapshotService {
         return false
     }
 
+    ; 轮询只需要下一份可用快照。复用正在采集的任务，避免多个目标或短周期
+    ; 反复取消同一工作器。启动和验证仍由 RequestFresh 保证请求代际。
+    RequestMonitorRefresh() {
+        if this.Stopped || this.PumpRunning || this.WorkerStarting
+            return 0
+        if this.PendingFreshRequestTicks
+            return this.PendingFreshRequestTicks
+        if this.WorkerPid
+            return this.RequestTicks
+        if !this.CanRetry()
+            return 0
+        return this.RequestFresh()
+    }
+
     RequestFresh() {
         if this.Stopped || this.PumpRunning
             return 0

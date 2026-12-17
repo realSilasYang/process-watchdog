@@ -345,6 +345,12 @@ RunProcessSnapshotServiceTests() {
     service.RequestTicks := 25000
     service.WorkerPid := currentPid
     service.WorkerStartedTicks := clockState.Now
+    Loop 3 {
+        AssertSnapshotService(service.RequestMonitorRefresh() == 25000
+            && !service.PendingFreshRequestTicks
+            && service.LatestSnapshotTicks == requestCaptureTicks,
+            "轮询刷新打断了正在采集的快照或使可用快照提前失效")
+    }
     freshRequestTicks := service.RequestFresh()
     AssertSnapshotService(freshRequestTicks > service.RequestTicks
         && freshRequestTicks >= clockState.Now,
