@@ -370,6 +370,18 @@ RunGuardRuntimePromptTests() {
     idleImageObservation := ObserveTarget(promptImagePath, idleImageIndex)
     AssertGuardRuntimePrompt(idleImageObservation.IsUnknown(),
         "初始化空闲阶段错误地把不可访问镜像路径推断为运行中")
+    idleImageState.StopPromptPending := true
+    AssertGuardRuntimePrompt(ObserveTarget(promptImagePath,
+        idleImageIndex).IsUnknown(), "弹窗期间仅凭近期启动误判了同名进程")
+    idleImageState.StoppedEvidenceTicks := GetTickCount64() - 120000
+    if idleImageState.StoppedEvidenceTicks > 0 {
+        delayedIndex := ProcessSnapshotIndex([{pid: promptImagePid,
+            name: "Dock_64.exe", exe: "", identity: "PROMPT-IMAGE-IDENTITY",
+            creation: DateAdd(A_Now, -60, "Seconds") ".000000+480"
+        }], GetTickCount64(), true, "", (*) => "PROMPT-IMAGE-IDENTITY")
+        AssertGuardRuntimePrompt(ObserveTarget(promptImagePath,
+            delayedIndex).IsRunning(), "仅有停止采样时刻时漏掉了延迟恢复")
+    }
 
     ; 带滞后时间戳的停止快照必须按证据年龄回拨停止基线，避免漏检快照后立即重启的进程。
     agedBaseline := runtimeController.BuildStoppedBaselineTime(105000, 102000)
@@ -501,6 +513,36 @@ RunGuardRuntimePromptTests() {
             && PathsEquivalent(upgradedSpecs.Probe.TargetPath, newExePath)
             && mockSnapshots.FreshRequests >= 1,
             "滞后缓存快照下未能即时识别升级后的新进程并自动关闭停止询问弹窗")
+
+        ; 定时器在监控持锁期间到期，必须让出执行权。旧快照无法确认路径，
+        ; 实时快照确认后，迟到的弹窗任务不能再次等待用户。
+        upgradeApp.guardRuntime := upgradeGuard
+        upgradeState.PID := 0
+        upgradeState.Pending := true
+        upgradeState.StopPromptPending := true
+        upgradeState.StopPromptTaskQueued := true
+        upgradeState.StopPromptGeneration := upgradeState.Generation
+        upgradeState.StopPromptCancellation := {Cancelled: false,
+            Close: (*) => promptAutoClosed++}
+        mockSnapshots.Index := ProcessSnapshotIndex([{pid: liveTestPid,
+            name: "SuiteClient_64.exe", exe: "", identity: ""}],
+            1000, true, GetCanonicalPath, (*) => "")
+        AssertGuardRuntimePrompt(upgradeApp.guardWorkGate.TryEnter("monitor"),
+            "无法模拟监控持锁")
+        try {
+            SetTimer(ShowRestartDecisionPrompt.Bind(oldExePath, upgradeState,
+                upgradeState.Generation, "SuiteClient"), -1)
+            Sleep(100)
+            AssertGuardRuntimePrompt(upgradeState.StopPromptPending
+                && upgradeState.StopPromptTaskQueued,
+                "弹窗在监控持锁期间进入了阻塞等待")
+        } finally upgradeApp.guardWorkGate.Leave()
+        upgradeGuard.MonitorTick()
+        Sleep(100)
+        AssertGuardRuntimePrompt(promptAutoClosed == 2
+            && !upgradeState.StopPromptPending && !upgradeState.Pending
+            && upgradeState.PID == liveTestPid,
+            "缓存身份未知时未用实时运行证据取消等待中的弹窗")
 
         ; WMI 时间戳绑定的受限句柄进程在后续轮询中必须保持有效身份，且询问期遇到
         ; 短暂未知观测时不得清除 StopPromptPending / Pending 挂起状态。

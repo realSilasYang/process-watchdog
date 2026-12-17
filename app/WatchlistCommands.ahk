@@ -1119,6 +1119,12 @@ ShowRestartDecisionPrompt(path, stateObj, generation, targetName, *) {
             stateObj.StopPromptTaskQueued := false
         return
     }
+    ; 单次计时器可能中断尚未结束的监控或配置事务。此时进入 WinWaitClose
+    ; 会挂起持锁线程，直到用户选择，后续轮询也就无法自动关闭弹窗。
+    if App.guardWorkGate.Busy {
+        SetTimer(, -50)
+        return
+    }
     choices := [
         {Text: Tr("立即恢复"), Value: "now"},
         {Text: Tr("等待 1 分钟"), Value: "minute1"},

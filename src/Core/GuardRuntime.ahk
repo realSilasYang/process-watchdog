@@ -426,7 +426,8 @@ class GuardRuntime {
                 if !this.IsSupervisorCurrent(path, stateObj,
                     observationGeneration)
                     continue
-                if (!hasLiveIdentity && targetObservation.IsStopped()
+                if (!hasLiveIdentity && (targetObservation.IsStopped()
+                    || (stateObj.StopPromptPending && targetObservation.IsUnknown()))
                     && this.CachedSnapshotIndex is ProcessSnapshotIndex
                     && this.CachedSnapshotIndex.CapturedAtTicks
                         < loopStartedTicks) {
@@ -443,7 +444,10 @@ class GuardRuntime {
                             if !this.IsSupervisorCurrent(path, stateObj,
                                 observationGeneration)
                                 continue
-                            if !liveObservation.IsStopped() {
+                            ; 未知快照只能由明确运行证据覆盖，不能降为停止。
+                            if liveObservation.IsRunning()
+                                || (targetObservation.IsStopped()
+                                    && liveObservation.IsUnknown()) {
                                 targetObservation := liveObservation
                                 this.RequestFreshSnapshotIfSupported()
                             }
@@ -604,6 +608,10 @@ class GuardRuntime {
     }
 
     BuildStoppedBaselineTime(nowTicks, evidenceTicks) {
+        return GuardRuntime.StoppedBaselineTime(nowTicks, evidenceTicks)
+    }
+
+    static StoppedBaselineTime(nowTicks, evidenceTicks) {
         elapsedMs := evidenceTicks > 0 && nowTicks > evidenceTicks
             ? nowTicks - evidenceTicks : 0
         offsetSeconds := Ceil(elapsedMs / 1000) + 1
@@ -765,6 +773,8 @@ class GuardRuntime {
             || !IsObject(this.Runtime.processSnapshots)
             return 0
         try {
+            if HasMethod(this.Runtime.processSnapshots, "RequestMonitorRefresh")
+                return this.Runtime.processSnapshots.RequestMonitorRefresh()
             if this.Runtime.processSnapshots.HasProp("RequestFresh")
                 return this.Runtime.processSnapshots.RequestFresh()
         } catch {

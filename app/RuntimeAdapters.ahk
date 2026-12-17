@@ -683,6 +683,15 @@ BuildTargetObservationContext(probeSpec, stateObj := "",
     minimumCreationTime := IsObject(stateObj)
         && stateObj.HasOwnProp("StoppedEvidenceCreationTime")
         ? stateObj.StoppedEvidenceCreationTime : ""
+    ; 只有停止采样时刻可用时，也按该次采样计算基线。
+    if minimumCreationTime == "" && IsObject(stateObj)
+        && stateObj.HasOwnProp("StoppedEvidenceTicks")
+        && stateObj.StoppedEvidenceTicks > 0 {
+        nowTicks := GetTickCount64()
+        if nowTicks >= stateObj.StoppedEvidenceTicks
+            minimumCreationTime := GuardRuntime.StoppedBaselineTime(
+                nowTicks, stateObj.StoppedEvidenceTicks)
+    }
     allowFamilyFallback := !(IsObject(stateObj)
         && stateObj.HasOwnProp("ResolvedTargetManual")
         && stateObj.ResolvedTargetManual)
@@ -709,23 +718,13 @@ BuildTargetObservationContext(probeSpec, stateObj := "",
             }
         }
     }
-    recentStartSeconds := 0
-    if IsObject(stateObj) {
-        if (stateObj.HasOwnProp("StopPromptPending")
-                && stateObj.StopPromptPending)
-            || (stateObj.HasOwnProp("Phase")
-                && (stateObj.Phase == GuardPhase.Starting
-                    || stateObj.Phase == GuardPhase.Verifying
-                    || stateObj.Phase == GuardPhase.WaitingRestart
-                    || stateObj.Phase == GuardPhase.SuspectedStopped)) {
-            recentStartSeconds := 30
-        }
-    }
     context := {
         AllowInaccessibleImageFallback: true,
         AllowFamilyFallback: allowFamilyFallback,
         ExcludedPaths: excludedPaths,
-        RecentStartSeconds: recentStartSeconds,
+        ; 进程启动时间必须晚于停止证据才能作为路径不可读时的运行证明。
+        ; 固定的近期时间窗口会把同名的无关进程误认成守护目标。
+        RecentStartSeconds: 0,
         PriorPID: priorPid,
         PriorCreationIdentity: priorIdentity,
         MinimumCreationTime: minimumCreationTime
